@@ -1,12 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
+import 'package:a2ui_flutter/a2ui_flutter.dart' show A2uiSurface;
 import 'package:dio/dio.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart' show PlatformException;
 import 'package:image_picker/image_picker.dart';
 import 'package:uuid/uuid.dart';
 import 'package:posthog_flutter/posthog_flutter.dart';
+import '../../genui/room_tuning.dart';
 import '../../services/analytics_service.dart';
 import '../../services/customer_assistant_service.dart';
 import '../../services/home_agent_client.dart';
@@ -51,6 +53,10 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
     bool allowWholeHome
   })? _roomQuestion;
   final _reviewErrors = <int, String>{};
+  // Room tuning surfaces and notes, keyed by the message they follow.
+  late final _tuning = RoomTuningSession(onReview: _reviewTuning);
+  final _surfaces = <int, String>{};
+  final _surfaceNotes = <int, String>{};
   bool _busy = false;
   bool _designingScene = false;
   bool get _live => mounted && widget.current();
@@ -70,6 +76,7 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
   void dispose() {
     _input.dispose();
     _scroll.dispose();
+    _tuning.dispose();
     super.dispose();
   }
 
@@ -107,6 +114,7 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
           _plan = null;
           _catalog = null;
           _input.clear();
+          _clearSurfaces();
         });
         _add(
             'Account or home access has changed. Reopen the assistant to check access.');
@@ -334,6 +342,10 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
     if (clarified && history.lastOrNull?.resident == true) history.removeLast();
     final historySlots = outstandingRequest == null ? 7 : 6;
     final clock = Stopwatch()..start();
+    final surfaces = !scene &&
+        photo == null &&
+        widget.client.supportsSurfaces &&
+        catalog.canTuneRooms;
     var turn = <String, dynamic>{
       'turn': const Uuid().v4(),
       'messages': [
@@ -354,7 +366,8 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
           catalog.rooms.single.ref == _focus)
         'sole_room': true,
       if (!scene && _motion != null) 'motion': _motion,
-      'selected': scene ? null : _focus
+      'selected': scene ? null : _focus,
+      if (surfaces) 'surfaces': true
     };
     _input.clear();
     setState(() {
@@ -390,7 +403,8 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
           'messages': turn['messages'],
           'room_lookup': false,
           'targets': scoped,
-          'selected': inferred.ref
+          'selected': inferred.ref,
+          if (surfaces) 'surfaces': true
         };
         reply = await widget.client.call('turn', turn);
         if (!_live) return;
@@ -403,6 +417,8 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
         }
         _add(visible, share: true);
       }
+      if (surfaces && reply['a2ui'] != null) await _showSurface(reply['a2ui']);
+      if (!_live) return;
       unawaited(AnalyticsService().logHomeAgentProgress(
           turn['turn'] as String, 'answered',
           latencyMs: clock.elapsedMilliseconds,
@@ -441,6 +457,63 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
       rethrow;
     }
   }
+
+  void _clearSurfaces() {
+    _tuning.clear();
+    _surfaces.clear();
+    _surfaceNotes.clear();
+  }
+
+  /// Shows a Worker-described room setting under the turn's last bubble,
+  /// seeded with the hub's own values, or a short note when it cannot be.
+  Future<void> _showSurface(Object? messages) async {
+    final catalog = _catalog!;
+    final anchor = _messages.length - 1;
+    String? unused, note;
+    try {
+      final request = _tuning.accept(
+          messages, (ref) => catalog.targets[ref]?.kind == 'r');
+      unused = request.surfaceId;
+      final room = catalog.targets[request.target]!;
+      final values = await catalog.roomTuning(room, request.setting);
+      if (!_live) return;
+      if (values == null) {
+        note =
+            '${catalog.targetLabel(room)} isn’t following its daily lighting right now, so this setting can’t be changed in chat.';
+      } else {
+        _tuning.seed(request,
+            roomName: catalog.targetLabel(room),
+            current: values.current,
+            minimum: values.minimum,
+            maximum: values.maximum);
+        unused = null;
+        setState(() => _surfaces[anchor] = request.surfaceId);
+      }
+    } on FormatException {
+      note =
+          'That room setting couldn’t be shown. Describe the change again or use Guided tools.';
+    } on DioException {
+      note = 'The hub didn’t share this room’s current setting. Try again.';
+    } finally {
+      if (unused != null) _tuning.discard(unused);
+    }
+    if (note != null && _live) setState(() => _surfaceNotes[anchor] = note!);
+  }
+
+  /// The resident reviewed a room setting on the phone. The Worker records
+  /// the phone-built step without inference; the native review card follows.
+  void _reviewTuning(RoomTuningChoice choice) => _run(() async {
+        final reply = await widget.client.call('propose', {
+          'id': const Uuid().v4(),
+          'step': {
+            'target': choice.target,
+            'operation': 'plan_room_tuning',
+            'arguments': roomTuningArguments(choice.setting, choice.value)
+          }
+        });
+        if (!_live) return;
+        await _showState(reply, prepare: true);
+      });
 
   AgentTarget? _savedScene(String planId, CustomerAction step) {
     if (step['operation'] != 'plan_generated_home_scene' ||
@@ -634,8 +707,10 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
           if (!_live) return;
           final isDraft = step['operation'] == 'plan_generated_home_scene';
           final isHomeApply = step['operation'] == 'plan_home_scene_edit';
-          if ((isDraft || isHomeApply) &&
-              widget.client.supportsSceneDrafts &&
+          final isTuning = step['operation'] == 'plan_room_tuning';
+          if ((((isDraft || isHomeApply) &&
+                      widget.client.supportsSceneDrafts) ||
+                  isTuning) &&
               res['plan_id'] == receipt) {
             if (isDraft) await _reloadCatalog();
             if (!_live) return;
@@ -658,6 +733,11 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
                   'applied' when res['after'] is Map => 'verified',
                   _ => null
                 };
+              } else if (isTuning &&
+                  res['operation'] == 'apply_room_tuning' &&
+                  res['status'] == 'applied' &&
+                  res['canonical_readback_verified'] == true) {
+                outcome = 'verified';
               }
             }
             if (outcome != null) {
@@ -738,6 +818,7 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
           _reviews.clear();
           _plan = null;
           _input.clear();
+          _clearSurfaces();
         });
         await _open(renewSession: true);
       });
@@ -878,9 +959,23 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
                                           row['planId'], row['index'], row),
                                   child: const Text('Use across the home')),
                           ])),
-                    for (final m in _messages)
+                    for (final (i, m) in _messages.indexed) ...[
                       AssistantMessageBubble(
                           resident: m.resident, text: m.text),
+                      if (_surfaceNotes[i] case final note?)
+                        Padding(
+                            padding: const EdgeInsets.only(bottom: 14),
+                            child: AssistantNote(note)),
+                      if (_tuning.surface(_surfaces[i] ?? '')
+                          case final surface?)
+                        Padding(
+                            padding: const EdgeInsets.only(bottom: 14),
+                            child: RoomTuningScope(
+                                busy: _busy || _pending || catalog == null,
+                                child: A2uiSurface(
+                                    key: ObjectKey(surface),
+                                    surface: surface))),
+                    ],
                     if (plan != null && steps.isNotEmpty)
                       Padding(
                           padding: const EdgeInsets.only(bottom: 14),

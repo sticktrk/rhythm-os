@@ -26,6 +26,11 @@ class TestAgent extends HomeAgentClient {
   CustomerAction Function(CustomerAction)? proposalForTurn;
   String answer =
       'The two lamps have different shades. A photo of both could help.';
+  Object? a2ui;
+  final fixedRefs = <String, String>{};
+  @override
+  String reference(String kind, String id) =>
+      fixedRefs['$kind/$id'] ?? super.reference(kind, id);
   @override
   Future<CustomerAction> call(String method,
       [CustomerAction body = const {}, Uint8List? photo]) async {
@@ -48,8 +53,22 @@ class TestAgent extends HomeAgentClient {
         'text': answer,
         'plan': plan,
         'history': history,
-        'proposed': plan != null
+        'proposed': plan != null,
+        if (a2ui != null) 'a2ui': a2ui
       };
+    }
+    if (method == 'propose') {
+      if (plan != null) history.add(plan!);
+      plan = {
+        'id': body['id'],
+        'expires': DateTime.now()
+            .add(const Duration(minutes: 5))
+            .millisecondsSinceEpoch,
+        'steps': [
+          {...body['step'], 'status': 'review'}
+        ]
+      };
+      return {'plan': plan, 'history': history, 'proposed': true};
     }
     if (method == 'claim') {
       plan!['steps'][body['index']]['status'] = 'claimed';
@@ -960,6 +979,278 @@ void main() {
             isEmpty);
       });
     }
+  });
+
+  group('room tuning surface', () {
+    const fixtureRef = 'r_0123456789abcdef01234567';
+    const surfaceId = 'tuning-11111111-1111-4111-8111-111111111111';
+    // The contract's shared fixture, exactly as the Worker expands it.
+    List<Map<String, dynamic>> fixture() => [
+          {
+            'version': '1.0',
+            'createSurface': {
+              'surfaceId': surfaceId,
+              'catalogId': 'https://rhythm.lighting/a2ui/catalog/v1.json'
+            }
+          },
+          {
+            'version': '1.0',
+            'updateComponents': {
+              'surfaceId': surfaceId,
+              'components': [
+                {
+                  'id': 'root',
+                  'component': 'RoomTuning',
+                  'target': fixtureRef,
+                  'setting': 'minimum_brightness',
+                  'suggested': 40,
+                  'roomName': {'@path': '/household/room_name'},
+                  'value': {'@path': '/household/value'},
+                  'current': {'@path': '/household/current'},
+                  'minimum': {'@path': '/household/minimum'},
+                  'maximum': {'@path': '/household/maximum'},
+                  'onReview': {
+                    'event': {'name': 'review_room_tuning'}
+                  }
+                }
+              ]
+            }
+          }
+        ];
+    late CustomerAction explain;
+    late CustomerAction applied;
+    setUp(() {
+      client.fixedRefs['r/a'] = fixtureRef;
+      client.supportsSurfaces = true;
+      client.a2ui = fixture();
+      explain = {
+        'room_id': 'a',
+        'state': 'active',
+        'adaptation_enabled': true,
+        'minimum_brightness': 20,
+        'maximum_brightness': 100,
+        'has_evening_brightness_ramp': true,
+        'profile_id': 'rhythm',
+        'light_readback': []
+      };
+      applied = {
+        'status': 'applied',
+        'operation': 'apply_room_tuning',
+        'plan_id': 'hub-plan',
+        'server_instance_id': 'fixture',
+        'server_acknowledged': true,
+        'canonical_readback_verified': true
+      };
+      hub = LightingChatHub(rooms, {'adjust_room_brightness'}, (op, args) async {
+        calls.add((op, args));
+        return switch (op) {
+          'explain_room_output' => explain,
+          'plan_room_tuning' => {
+              'plan_id': 'hub-plan',
+              'operation': 'apply_room_tuning',
+              'server_instance_id': 'fixture',
+              'room_id': args['room_id'],
+              'affected_rooms': [
+                {'room_id': 'a', 'name': 'Kitchen'}
+              ],
+              'samples': [
+                {
+                  'before': {'hour': 17.5, 'brightness': 35},
+                  'after': {'hour': 17.5, 'brightness': 45}
+                },
+                {
+                  'before': {'hour': 19.5, 'brightness': 20},
+                  'after': {'hour': 19.5, 'brightness': 41}
+                }
+              ],
+              'requires_confirmation': true,
+              'apply_arguments': {'plan_id': 'hub-plan'}
+            },
+          'apply_room_tuning' => applied,
+          'read_plan_outcome' => applied,
+          _ => {}
+        };
+      }, () {},
+          catalog: {
+            'explain_room_output',
+            'adjust_room_brightness',
+            'plan_room_tuning',
+            'apply_room_tuning'
+          });
+    });
+    Finder slider() => find.byType(Slider);
+    // ListView children are laid out lazily, so ensureVisible stops at the
+    // estimated end of a long conversation.
+    Future<void> reveal(WidgetTester t, Finder target) async {
+      await t.dragUntilVisible(
+          target, find.byType(ListView), const Offset(0, -120));
+      await t.pumpAndSettle();
+    }
+
+    testWidgets('the shared fixture renders with values seeded from the hub',
+        (t) async {
+      await open(t, initialRoomId: 'a');
+      await send(t, 'Keep the Kitchen brighter after dusk');
+      final turn = client.calls.singleWhere((c) => c.$1 == 'turn').$2;
+      expect(turn['surfaces'], isTrue);
+      expect(turn.toString(), isNot(contains('Kitchen')));
+      expect(slider(), findsOneWidget);
+      expect(find.text('Dimmest brightness'), findsOneWidget);
+      expect(find.text('Now 20%'), findsOneWidget);
+      expect(find.text('New 40%'), findsOneWidget);
+      final s = t.widget<Slider>(slider());
+      expect((s.min, s.max, s.value, s.divisions), (1.0, 100.0, 40.0, 99));
+      expect(calls.where((c) => c.$1 == 'explain_room_output'), isNotEmpty);
+      expect(
+          t
+              .widget<FilledButton>(
+                  find.widgetWithText(FilledButton, 'Review change'))
+              .onPressed,
+          isNotNull);
+    });
+
+    testWidgets(
+        'moving the slider and tapping Review change proposes the validated step and shows the native review',
+        (t) async {
+      await open(t, initialRoomId: 'a');
+      await send(t, 'Keep the Kitchen brighter after dusk');
+      await t.ensureVisible(slider());
+      await t.drag(slider(), const Offset(80, 0));
+      await t.pumpAndSettle();
+      final chosen = t.widget<Slider>(slider()).value;
+      expect(chosen, isNot(40.0));
+      final review = find.widgetWithText(FilledButton, 'Review change');
+      await t.ensureVisible(review);
+      await t.tap(review);
+      await t.pumpAndSettle();
+      final propose = client.calls.singleWhere((c) => c.$1 == 'propose').$2;
+      expect(propose['step'], {
+        'target': fixtureRef,
+        'operation': 'plan_room_tuning',
+        'arguments': {'setting': 'minimum_brightness', 'value': chosen.round()}
+      });
+      expect(propose['step']['arguments']['value'], isA<int>());
+      expect(calls.singleWhere((c) => c.$1 == 'plan_room_tuning').$2, {
+        'room_id': 'a',
+        'setting': 'minimum_brightness',
+        'value': chosen.round()
+      });
+      final card = find.byType(AssistantReviewCard).last;
+      expect(
+          find.descendant(
+              of: card,
+              matching: find.text('Dimmest brightness ${chosen.round()}%')),
+          findsOneWidget);
+      expect(find.textContaining('At sunset (5:30 pm): 35% now, 45% after'),
+          findsOneWidget);
+      // While the review is pending the surface cannot propose again.
+      expect(
+          t
+              .widget<FilledButton>(
+                  find.widgetWithText(FilledButton, 'Review change'))
+              .onPressed,
+          isNull);
+      final apply = find.text('Apply reviewed steps');
+      await reveal(t, apply);
+      await t.tap(apply);
+      await t.pumpAndSettle();
+      expect(calls.singleWhere((c) => c.$1 == 'apply_room_tuning').$2,
+          {'plan_id': 'hub-plan', 'confirmed': true});
+      expect(
+          client.calls.singleWhere((c) => c.$1 == 'receipt').$2['outcome'],
+          'verified');
+    });
+
+    testWidgets(
+        'an apply that waits for the owner is recorded and settled by Check outcome',
+        (t) async {
+      await open(t, initialRoomId: 'a');
+      await send(t, 'Keep the Kitchen brighter after dusk');
+      final review = find.widgetWithText(FilledButton, 'Review change');
+      await t.ensureVisible(review);
+      await t.tap(review);
+      await t.pumpAndSettle();
+      final outcome = applied;
+      applied = {
+        'status': 'awaiting_owner_approval',
+        'plan_id': 'hub-plan',
+        'expires_at_epoch_ms': 1
+      };
+      final apply = find.text('Apply reviewed steps');
+      await reveal(t, apply);
+      await t.tap(apply);
+      await t.pumpAndSettle();
+      final receipt = client.calls.lastWhere((c) => c.$1 == 'receipt').$2;
+      expect((receipt['outcome'], receipt['receipt']),
+          ('awaiting_owner', 'hub-plan'));
+      applied = outcome;
+      final check = find.text('Check outcome');
+      await reveal(t, check);
+      await t.tap(check);
+      await t.pumpAndSettle();
+      expect(calls.last.$1, 'read_plan_outcome');
+      expect(client.calls.lastWhere((c) => c.$1 == 'receipt').$2['outcome'],
+          'verified');
+    });
+
+    for (final (name, payload) in [
+      (
+        'a setting outside the catalog',
+        () => fixture()
+          ..[1]['updateComponents']['components'][0]['setting'] =
+              'maximum_brightness'
+      ),
+      (
+        'an updateDataModel message',
+        () => [
+              ...fixture(),
+              {
+                'version': '1.0',
+                'updateDataModel': {
+                  'surfaceId': surfaceId,
+                  'path': '/household',
+                  'value': {'current': 99}
+                }
+              }
+            ]
+      ),
+      (
+        'an unknown room',
+        () => fixture()
+          ..[1]['updateComponents']['components'][0]['target'] =
+              'r_ffffffffffffffffffffffff'
+      ),
+    ]) {
+      testWidgets('$name is rejected with a plain note', (t) async {
+        client.a2ui = payload();
+        await open(t, initialRoomId: 'a');
+        await send(t, 'Keep the Kitchen brighter after dusk');
+        expect(slider(), findsNothing);
+        expect(find.textContaining('couldn’t be shown'), findsOneWidget);
+        expect(calls.where((c) => c.$1 == 'plan_room_tuning'), isEmpty);
+      });
+    }
+
+    testWidgets('a room that is not adapting gets a note instead of a slider',
+        (t) async {
+      explain = {...explain, 'state': 'mood'};
+      await open(t, initialRoomId: 'a');
+      await send(t, 'Keep the Kitchen brighter after dusk');
+      expect(slider(), findsNothing);
+      expect(find.textContaining('isn’t following its daily lighting'),
+          findsOneWidget);
+    });
+
+    testWidgets('nothing is requested or rendered without Worker support',
+        (t) async {
+      client.supportsSurfaces = false;
+      await open(t, initialRoomId: 'a');
+      await send(t, 'Keep the Kitchen brighter after dusk');
+      final turn = client.calls.singleWhere((c) => c.$1 == 'turn').$2;
+      expect(turn.containsKey('surfaces'), isFalse);
+      expect(slider(), findsNothing);
+      expect(find.textContaining('couldn’t be shown'), findsNothing);
+    });
   });
 
   test(

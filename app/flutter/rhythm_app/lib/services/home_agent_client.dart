@@ -77,17 +77,20 @@ class HomeAgentClient {
   String? session;
   bool supportsSceneDrafts = false;
   bool supportsRoomLookup = false;
+  bool supportsSurfaces = false;
 
   Future<bool> openSession() async {
     session = null;
     supportsSceneDrafts = false;
     supportsRoomLookup = false;
+    supportsSurfaces = false;
     try {
       final state = await call('open');
       if (state['inference_provider'] != 'openai') return false;
       session = state['session'] as String;
       supportsSceneDrafts = state['scene_drafts'] == true;
       supportsRoomLookup = state['room_lookup'] == true;
+      supportsSurfaces = state['surfaces'] == true;
       return true;
     } on DioException catch (e) {
       final body = e.response?.data;
@@ -156,7 +159,7 @@ class HomeAgentClient {
       throw StateError('Account or installation changed');
     }
     final inference = method == 'turn' || method == 'photo';
-    if (inference && session == null) {
+    if ((inference || method == 'propose') && session == null) {
       throw StateError('Open the lighting assistant before sending a message');
     }
     final data = photo == null
@@ -168,7 +171,9 @@ class HomeAgentClient {
                 contentType: DioMediaType('image', 'jpeg'))
           });
     // A Worker rolled back during chat cannot process an OpenAI-bound turn.
-    final version = inference || method == 'open' ? 'v2' : 'v1';
+    // A phone-built proposal is recorded like the end of a v2 turn.
+    final version =
+        inference || method == 'open' || method == 'propose' ? 'v2' : 'v1';
     final reply = await _http.postUri(endpoint.resolve('/$version/$method'),
         data: data,
         options: Options(headers: {

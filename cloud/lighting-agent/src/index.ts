@@ -4,6 +4,7 @@ import jpeg from "jpeg-js";
 import { z } from "zod";
 import { ConversationIndex, LightingConversation } from "./conversation.ts";
 import { Failure, id, infer, turnSchema } from "./planner.ts";
+import { expandSurface, proposeSchema } from "./surface.ts";
 
 export { ConversationIndex, LightingConversation };
 export interface Env {
@@ -102,11 +103,13 @@ async function route(req: Request, env: Env) {
   if (path === "/health" && req.method === "GET")
     return json({ service: "lighting-agent", protocol: 2 });
   const op = path.match(
-    /^\/v[12]\/(open|status|turn|photo|prepare|claim|receipt|cancel|clear|forget)$/,
+    /^\/v[12]\/(open|status|turn|photo|propose|prepare|claim|receipt|cancel|clear|forget)$/,
   )?.[1];
   const v2 = path.startsWith("/v2/");
   const inference = op === "open" || op === "turn" || op === "photo";
-  if (!op || (v2 && !inference)) return json({}, 404);
+  // A phone-built proposal needs no inference but exists only on v2.
+  if (!op || (v2 ? !inference && op !== "propose" : op === "propose"))
+    return json({}, 404);
   if (req.method !== "POST") return json({}, 405);
   const bearer = req.headers.get("authorization") ?? "";
   if (!/^Bearer [^\s]+$/i.test(bearer)) return json({}, 401);
@@ -145,7 +148,7 @@ async function route(req: Request, env: Env) {
   }
   if (
     env.ACCEPT_NEW_TURNS !== "true" &&
-    ["turn", "photo", "claim"].includes(op)
+    ["turn", "photo", "propose", "claim"].includes(op)
   )
     return json({ error: "pilot_paused" }, 503);
   const name = Buffer.from(
@@ -167,6 +170,7 @@ async function route(req: Request, env: Env) {
             inference_provider: "openai",
             scene_drafts: true,
             room_lookup: true,
+            surfaces: true,
           }
         : reply.data,
       reply.code,
@@ -199,6 +203,30 @@ async function route(req: Request, env: Env) {
       return json({}, 415);
     payload = JSON.parse((await bounded(req, 24000)).toString("utf8"));
   }
+  if (op === "propose") {
+    // The phone built this step from a surface it validated. No inference or
+    // quota; it becomes the durable plan exactly as a model step would.
+    const proposal = proposeSchema.parse(payload);
+    const admission = await agent.control(session, "begin", {
+      turn: proposal.id,
+    });
+    if (admission.code !== 200) return json(admission.data, admission.code);
+    try {
+      const reply = await agent.finish(
+        session,
+        proposal.id,
+        [proposal.step],
+        false,
+      );
+      return json(
+        reply.code === 200 ? { ...reply.data, proposed: true } : reply.data,
+        reply.code,
+      );
+    } catch (error) {
+      await agent.control(session, "abort", { turn: proposal.id });
+      throw error;
+    }
+  }
   if (op !== "turn" && op !== "photo") {
     const body = z.record(z.string(), z.unknown()).parse(payload);
     const reply = await agent.control(session, op, body);
@@ -230,6 +258,9 @@ async function route(req: Request, env: Env) {
               text: decision.text,
               proposed: decision.steps.length > 0,
               room_query: decision.room_query,
+              ...(decision.surface
+                ? { a2ui: expandSurface(decision.surface, turn.turn) }
+                : {}),
             }
           : {}),
       },

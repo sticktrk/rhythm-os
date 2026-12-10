@@ -38,6 +38,10 @@ class HomeAgentCatalog {
   final Map<String, CustomerAction> _savedScenes;
   bool get canCreateHomeScene => generatedSceneTarget != null;
 
+  /// Room tuning is reviewed through the hub's own plan and apply pair.
+  bool get canTuneRooms =>
+      hub.catalog.containsAll({'plan_room_tuning', 'apply_room_tuning'});
+
   late final Map<String, RhythmTopologyNode> _roomNodes = {
     for (final room in hub.rooms) room.id: room
   };
@@ -364,6 +368,55 @@ class HomeAgentCatalog {
     return result;
   }
 
+  /// The hub's current value and bounds for tuning [room], or null when the
+  /// hub cannot plan [setting] for it now. `plan_room_tuning` requires an
+  /// active, adapting room, and the evening width needs an evening ramp.
+  Future<({num current, num minimum, num maximum})?> roomTuning(
+      AgentTarget room, String setting) async {
+    if (room.kind != 'r' || !canTuneRooms) return null;
+    final r = await hub.call('explain_room_output', {'room_id': room.id});
+    if (r['room_id'] != room.id) throw StateError('Room changed');
+    final lights =
+        (r['light_readback'] as List? ?? []).whereType<Map>().toList();
+    if (r['state'] != 'active' ||
+        r['adaptation_enabled'] != true ||
+        (lights.isNotEmpty &&
+            lights.every((l) => l['control_scope'] == 'outside_ha_selection'))) {
+      return null;
+    }
+    if (setting == 'minimum_brightness') {
+      final current = r['minimum_brightness'], top = r['maximum_brightness'];
+      if (current is! int || top is! int || top <= 1) return null;
+      return (current: current, minimum: 1, maximum: top);
+    }
+    if (setting != 'evening_brightness_width' ||
+        r['has_evening_brightness_ramp'] != true) {
+      return null;
+    }
+    // A room override's curve replaces the profile's; otherwise read the
+    // profile itself.
+    final override = r['profile_override'];
+    var curve = override is Map ? override['curve'] : null;
+    if (curve == null) {
+      final profile = r['profile_id'];
+      if (profile is! String || !hub.catalog.contains('read_profile_curve')) {
+        return null;
+      }
+      final day = await hub.call('read_profile_curve', {
+        'view': 'day',
+        'profile_id': profile,
+        'samples_per_hour': 1,
+        'max_steps': 1
+      });
+      curve = day['config'] is Map ? day['config']['curve'] : null;
+    }
+    final width = curve is Map && curve['type'] == 'super-gaussian'
+        ? curve['width_right_bri']
+        : null;
+    if (width is! num) return null;
+    return (current: width, minimum: 0.2, maximum: 2.0);
+  }
+
   String nameFor(String value) {
     for (final target in targets.values) {
       if (target.id == value) return target.name;
@@ -377,7 +430,9 @@ class HomeAgentCatalog {
         ? generatedSceneTarget
         : targets[step['target']];
     final op = step['operation'] as String;
-    if (target == null || !target.tools.contains(op)) {
+    final tuning = op == 'plan_room_tuning' && target?.kind == 'r';
+    if (target == null ||
+        !(target.tools.contains(op) || (tuning && canTuneRooms))) {
       throw StateError('Target or capability changed');
     }
     final args = CustomerAction.from(step['arguments'] as Map);
@@ -440,6 +495,11 @@ class HomeAgentCatalog {
               args['delta_minutes'] as int,
               args['transition'] as String? ?? 'only')
         });
+      } else if (tuning) {
+        params.addAll({
+          'room_id': target.id,
+          ...roomTuningArguments(args['setting'], args['value'])
+        });
       } else if (op == 'plan_motion_target') {
         final room = targets[args['room']];
         if (room == null || room.kind != 'r') {
@@ -490,18 +550,32 @@ class HomeAgentCatalog {
         'confirmed': true,
         if (op == 'plan_motion_target') 'server_instance_id': instance
       };
-      proof = {
-        for (final k in [
-          'before',
-          'proposal',
-          'affected_rooms',
-          'before_targets',
-          'after_targets',
-          'sensor_id',
-          'room_id'
-        ])
-          if (preview.containsKey(k)) k: preview[k]
-      };
+      if (tuning) {
+        final apply = preview['apply_arguments'];
+        if (preview['operation'] != operation ||
+            preview['room_id'] != target.id ||
+            (apply is Map && apply['plan_id'] != plan)) {
+          throw StateError('Fresh preview required');
+        }
+        if (apply is Map) dispatch = {...apply, 'confirmed': true};
+        final tuned = _describeTuning(params, preview);
+        title = tuned.title;
+        detail = tuned.detail;
+        proof = tuned.proof;
+      } else {
+        proof = {
+          for (final k in [
+            'before',
+            'proposal',
+            'affected_rooms',
+            'before_targets',
+            'after_targets',
+            'sensor_id',
+            'room_id'
+          ])
+            if (preview.containsKey(k)) k: preview[k]
+        };
+      }
       final affected = (preview['affected_rooms'] as List? ?? [])
           .whereType<String>()
           .map(nameFor)
@@ -512,6 +586,7 @@ class HomeAgentCatalog {
           ].join(', ')} at ${args['brightness_percent']}% brightness. You can review applying it to your home after it is saved.',
         'plan_home_scene_edit' =>
           'Apply ${target.name} throughout this installation. Replaces saved Mood bindings. Affected rooms: $affected.',
+        'plan_room_tuning' => '${target.name} · ${title!}. ${detail!}',
         'plan_light_schedule_edit' =>
           'Shift ${args['transition'] == 'all' ? 'every enabled timed transition' : 'the selected timed transition'} in ${target.name} by ${args['delta_minutes']} minutes. Affected rooms: $affected.',
         _ =>
@@ -525,6 +600,79 @@ class HomeAgentCatalog {
     return AgentReview(target, operation, dispatch, description, proof, digest,
         title: title, detail: detail);
   }
+}
+
+/// The hub's `plan_room_tuning` arguments for a reviewed [setting] and
+/// [value]. The hub reads `minimum_brightness` as an integer.
+CustomerAction roomTuningArguments(Object? setting, Object? value) {
+  if (setting == 'minimum_brightness' &&
+      value is num &&
+      value == value.roundToDouble() &&
+      value >= 1 &&
+      value <= 100) {
+    return {'setting': setting, 'value': value.toInt()};
+  }
+  if (setting == 'evening_brightness_width' &&
+      value is num &&
+      value >= 0.2 &&
+      value <= 2.0) {
+    return {'setting': setting, 'value': value.toDouble()};
+  }
+  throw const FormatException('Choose a supported room setting and value.');
+}
+
+String _clock(Object? hour) {
+  if (hour is! num) return '';
+  final minutes = (hour * 60).round() % 1440;
+  final h = minutes ~/ 60, m = minutes % 60;
+  return '${h % 12 == 0 ? 12 : h % 12}:${m.toString().padLeft(2, '0')} ${h < 12 ? 'am' : 'pm'}';
+}
+
+({String title, String detail, CustomerAction proof}) _describeTuning(
+    CustomerAction params, CustomerAction preview) {
+  final samples = preview['samples'];
+  if (samples is! List ||
+      samples.length != 2 ||
+      samples.any((s) =>
+          s is! Map ||
+          s['before'] is! Map ||
+          s['after'] is! Map ||
+          s['before']['brightness'] is! num ||
+          s['after']['brightness'] is! num)) {
+    throw const FormatException(
+        'The hub returned an unexpected preview. Request a new review.');
+  }
+  final brightness = params['setting'] == 'minimum_brightness';
+  final value = params['value'] as num;
+  final title = brightness
+      ? 'Dimmest brightness $value%'
+      : 'Evening brightness width $value';
+  final lines = <String, String>{};
+  for (final (i, s) in samples.cast<Map>().indexed) {
+    final label = i == 0 ? 'At sunset' : 'Two hours later';
+    lines['$label (${_clock(s['before']['hour'])})'] =
+        '${s['before']['brightness']}% now, ${s['after']['brightness']}% after';
+  }
+  final notice = preview['curve_notice'];
+  final detail = [
+    'This room only. Warmth stays the same.',
+    for (final e in lines.entries) '${e.key}: ${e.value}.',
+    if (notice is String) notice,
+  ].join(' ');
+  final rooms = (preview['affected_rooms'] as List? ?? [])
+      .whereType<Map>()
+      .map((r) => r['name'])
+      .whereType<String>()
+      .toList();
+  return (
+    title: title,
+    detail: detail,
+    proof: {
+      ...lines,
+      if (rooms.isNotEmpty) 'Rooms changed': rooms.join(', '),
+      if (notice is String) 'Note': notice,
+    }
+  );
 }
 
 CustomerAction shiftSchedule(CustomerAction definition, int delta,
