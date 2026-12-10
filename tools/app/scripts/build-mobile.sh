@@ -1046,7 +1046,9 @@ else
             if [ -n "$TESTFLIGHT_CHANGELOG" ]; then
                 TESTFLIGHT_UPLOAD_ARGS+=(--changelog "$TESTFLIGHT_CHANGELOG")
             fi
-            python3 "$REPO_ROOT/tools/ci/lighting_release_evaluations.py"
+            # TestFlight is where a pull request is tried on a phone before
+            # merge. Lighting evaluation evidence exists only for master, so
+            # this upload does not require it; Play and server releases do.
             fastlane pilot upload "${TESTFLIGHT_UPLOAD_ARGS[@]}"
             write_store_build_receipt \
                 app-store-connect testflight "$IPA_FILE" "$RESOLVED_BUILD_NUMBER"
