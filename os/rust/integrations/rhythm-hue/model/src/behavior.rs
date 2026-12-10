@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet};
 /// ## Example
 ///
 /// ```
-/// use rhythm_hue::HueBehaviorTracker;
+/// use rhythm_hue_model::HueBehaviorTracker;
 ///
 /// let mut tracker = HueBehaviorTracker::new();
 ///

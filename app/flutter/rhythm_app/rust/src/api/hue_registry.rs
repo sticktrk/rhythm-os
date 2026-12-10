@@ -3,7 +3,7 @@
 //! These functions expose the HueBehaviorTracker to Flutter via
 //! flutter_rust_bridge, using a functional pattern (take state, return new state).
 
-use rhythm_hue::HueBehaviorTracker;
+use rhythm_hue_model::HueBehaviorTracker;
 
 use super::dto::{
     BehaviorRemoveResultDto, HueBehaviorTrackerDto, HueButtonDto, HueRoomDto, HueSwitchDeviceDto,

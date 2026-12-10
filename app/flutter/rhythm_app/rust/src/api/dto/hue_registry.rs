@@ -2,7 +2,7 @@
 //!
 //! These types are designed for FFI compatibility (no HashMap/HashSet).
 
-use rhythm_hue::{HueBehaviorTracker, HueButton, HueRoom, HueSwitchDevice};
+use rhythm_hue_model::{HueBehaviorTracker, HueButton, HueRoom, HueSwitchDevice};
 
 /// DTO for HueBehaviorTracker state.
 ///

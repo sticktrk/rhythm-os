@@ -10,8 +10,12 @@ crate-type = ["cdylib", "staticlib"]
 [dependencies]
 rhythm-core = { path = "../../../../os/rust/core/rhythm-core" }
 rhythm-profile = { path = "../../../../os/rust/core/rhythm-profile" }
-rhythm-hue = { path = "../../../../os/rust/integrations/rhythm-hue" }
+rhythm-hue-model = { path = "../../../../os/rust/integrations/rhythm-hue/model" }
 flutter_rust_bridge = "=2.11.1"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
+
+# The bridge uses shared Wasm memory. Enable its instruction set during release optimization.
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-O", "--enable-threads", "--enable-bulk-memory", "--enable-nontrapping-float-to-int"]
