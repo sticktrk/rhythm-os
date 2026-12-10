@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:rhythm_sdk/rhythm_sdk.dart';
 
 /// Reports physical feedback without changing the engine's desired profiles.

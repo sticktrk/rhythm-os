@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'solar_orbit.dart'; // For CelestialColors
 
 /// Warm amber color for settings icons (like Streaks app)

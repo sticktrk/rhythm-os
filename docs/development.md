@@ -106,7 +106,7 @@ See [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## Optional surfaces
 
-- Flutter: use Flutter **3.44.6**, then run `flutter pub get` and
+- Flutter: use Flutter **3.50.2**, then run `flutter pub get` and
   `flutter analyze` from `app/flutter/rhythm_app`. Test one file with
   `flutter test test/<file>_test.dart`. `flutter test` with no file argument
   is the app-suite final check. The SDK dependency resolves within this

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rhythm_app/widgets/matter_setup_code_dialog.dart';
 import 'package:rhythm_sdk/rhythm_sdk.dart';

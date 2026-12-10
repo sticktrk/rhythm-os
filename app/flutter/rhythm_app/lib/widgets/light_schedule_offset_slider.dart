@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Named-schedule solar offsets are intentionally a small adjustment around
 /// the selected anchor. The SDK keeps a wider range for wire compatibility.

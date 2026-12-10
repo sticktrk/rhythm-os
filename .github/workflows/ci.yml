@@ -60,7 +60,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
-          flutter-version: 3.44.6
+          flutter-version: 3.50.2
       - name: Dependencies
         working-directory: app/flutter/rhythm_app
         run: flutter pub get
@@ -121,7 +121,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
-          flutter-version: 3.44.6
+          flutter-version: 3.50.2
       - uses: actions/setup-node@v5
         with:
           node-version: '24'

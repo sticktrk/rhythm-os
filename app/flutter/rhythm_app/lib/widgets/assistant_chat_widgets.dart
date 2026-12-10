@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../utils/app_color_temperature.dart';
 import 'solar_orbit.dart' show CelestialColors;
