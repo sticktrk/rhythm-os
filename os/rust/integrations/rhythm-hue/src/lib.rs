@@ -6,10 +6,10 @@
 //! only on Linux.
 
 pub mod api_types;
-pub mod behavior;
+pub use rhythm_hue_model::behavior;
 pub mod ble;
 pub mod controller;
-pub mod device_types;
+pub use rhythm_hue_model::device_types;
 pub mod discovery;
 pub mod events;
 pub mod hub_state;
