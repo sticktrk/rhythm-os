@@ -1,6 +1,6 @@
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:rhythm_core/rhythm_core.dart' as rhythm_colors show ColorUtils;
 import 'package:rhythm_sdk/rhythm_sdk.dart' show RhythmLightCapabilities;
 
