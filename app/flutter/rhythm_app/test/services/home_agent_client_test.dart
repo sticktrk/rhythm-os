@@ -56,6 +56,30 @@ void main() {
     expect(requests.last.headers['x-rhythm-session'], 'fixture-session');
   });
 
+  test('capability-gated remote chat sends the photo with no hub context',
+      () async {
+    response['remote_mcp_chat'] = true;
+    expect(await client.openSession(), isTrue);
+    response = {
+      'remote_available': true,
+      'credential_id': 'id',
+      'running': true,
+    };
+    final state = await client.sendRemote(
+        'turn-id', 'Set a cloudy-day scene', Uint8List.fromList([1, 2, 3]));
+    expect(state.running, isTrue);
+    expect(state.credentialId, 'id');
+    final upload = requests.last;
+    expect(upload.uri.path, '/v3/photo');
+    expect(upload.headers['x-rhythm-turn'], 'turn-id');
+    expect(upload.headers, isNot(contains('x-rhythm-session')));
+    final data = upload.data as FormData;
+    expect(data.fields.single.key, 'turn');
+    expect(data.fields.single.value,
+        '{"id":"turn-id","text":"Set a cloudy-day scene"}');
+    expect(data.files.single.key, 'photo');
+  });
+
   test('old or mismatched providers cannot receive resident input', () async {
     expect(await client.openSession(), isTrue);
     response.remove('inference_provider');

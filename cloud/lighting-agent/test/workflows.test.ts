@@ -832,3 +832,39 @@ test("a room lookup with no focus is not blocked by installation operations", as
   assert.match(body, /new room takes precedence/);
   assert.ok(!body.includes(hub) && !body.includes("plan_installation_modes"));
 });
+
+test("the gateway receives photo payloads and correlates each call of a read follow-up", async () => {
+  const sceneId = "c_" + "f".repeat(24);
+  const request = turnSchema.parse({
+    ...turn,
+    targets: [{
+      ref: sceneId, name: "Fixture Scene", included: true,
+      tools: ["plan_home_scene_edit"],
+      configuration: { documents: { scene: { id: sceneId, name: "Fixture Scene" } } },
+    }],
+  });
+  const trace = { turn: request.turn, account: "fixture-account", conversation: "fixture-chat", route: "v2/photo" };
+  let calls = 0;
+  await infer({
+    OPENAI_API_KEY: "provider-fixture",
+    RHYTHM_AI_GATEWAY_URL: "https://gateway.ai.cloudflare.com/v1/fixture-account/fixture-gateway/openai/",
+    RHYTHM_AI_GATEWAY_TOKEN: "gateway-fixture",
+    CF_VERSION_METADATA: { id: "fixture-version" },
+  }, request, "fixture", async (input, init) => {
+    calls++;
+    assert.equal(String(input), "https://gateway.ai.cloudflare.com/v1/fixture-account/fixture-gateway/openai/responses");
+    const headers = new Headers(init?.headers);
+    assert.equal(headers.get("authorization"), "Bearer provider-fixture");
+    assert.equal(headers.get("cf-aig-authorization"), "Bearer gateway-fixture");
+    assert.equal(headers.get("cf-aig-collect-log-payload"), "true");
+    assert.equal(headers.get("cf-aig-skip-cache"), "true");
+    assert.deepEqual(JSON.parse(headers.get("cf-aig-metadata")!), {
+      ...trace, call: calls, worker_version: "fixture-version",
+    });
+    assert.match(String(init?.body), /data:image\/jpeg;base64,fixture/);
+    return modelReply(calls === 1
+      ? { text: "", steps: [], reads: [{ target: sceneId, operation: "read_automation_settings" }] }
+      : { text: "Fixture advice", steps: [] })(input, init);
+  }, undefined, trace);
+  assert.equal(calls, 2);
+});

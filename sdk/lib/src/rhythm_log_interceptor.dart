@@ -30,6 +30,7 @@ class RhythmLogInterceptor extends Interceptor {
     final path = err.requestOptions.uri.path;
     final sensitive = path.contains('/api/assistant/') ||
         path.contains('/api/auth/agent-tokens') ||
+        path.endsWith('/api/auth/lighting-chat-token') ||
         path.endsWith('/api/auth/assistant-clients');
     _log.warning(
       '${err.type.name} ${err.requestOptions.method} '

@@ -60,9 +60,11 @@ Returns a fresh public topology node array with:
 - server version and observation time;
 - `topology_resource_sha256`, calculated from exactly the returned node array.
 
-Display names are present because a user-facing setup flow needs them. They
-must not be copied into analytics, logs, plan IDs, or model-provider telemetry
-unless a separately reviewed privacy contract requires it.
+Display names support user-facing setup and identifying the right room or
+light. Hosted lighting chat can send hub tool results, including these names,
+to the model and a configured private AI Gateway. Product analytics and plan
+IDs exclude display names.
+[Hosted chat data contract](cloud-assistant-contract.md#model-and-telemetry-boundary)
 
 ### Running an operation
 
@@ -78,7 +80,7 @@ Read operations include previews. A temporary-output tool can change lights
 immediately. A persistent tool accepts explicit confirmation and the arguments
 from its preview. Plans are bound to the creating credential. By default an agent's
 apply request returns `awaiting_owner_approval`. The hub owner reviews the
-change under **Assistant access**. Owners can also list pending plans with
+change under **Assistant access** or inside hosted lighting chat. Owners can also list pending plans with
 `GET /api/assistant/approvals` and submit `approve` or `decline` to
 `POST /api/assistant/approvals/{plan_id}`. The creating client polls
 `read_plan_outcome` for the decision and receipt.
@@ -243,6 +245,14 @@ redirect. Clients that use a static bearer can still obtain one through
 `POST /api/auth/agent-tokens`. Local owners can list registrations with
 `GET /api/auth/agent-tokens` and revoke one with
 `DELETE /api/auth/agent-tokens/{id}`.
+
+Hosted lighting chat uses a dedicated credential issued through
+`POST /api/auth/lighting-chat-token` on the owner's local connection. It can
+access Remote MCP and revoke itself through
+`DELETE /api/auth/lighting-chat-token`. This credential always requires owner
+review for persistent changes. The one-time token goes to the selected
+conversation's Worker, where it is encrypted. Owners can revoke it under
+**Assistant access**, including any reviews still waiting on that credential.
 
 An `assistant_attention` event tells the app to reload pending requests.
 For a new request the hub can also ring registered iPhones. The notification

@@ -44,6 +44,22 @@ void main() {
         ]);
   });
 
+  test('lighting chat obtains the dedicated credential without redirects',
+      () async {
+    registerFallbackValue(Options());
+    const path = 'api/auth/lighting-chat-token';
+    when(() => dio.post<Map<String, dynamic>>(path,
+            options: any(named: 'options')))
+        .thenAnswer((_) async => Response(
+            requestOptions: RequestOptions(),
+            data: {'token_id': 'fixture', 'token': 'dedicated'}));
+    expect(await api.createLightingChatCredential(),
+        (id: 'fixture', token: 'dedicated'));
+    final options = verify(() => dio.post<Map<String, dynamic>>(path,
+        options: captureAny(named: 'options'))).captured.single as Options;
+    expect(options.followRedirects, isFalse);
+  });
+
   test('lists phone connection destinations and sends bounded owner decisions',
       () async {
     when(() => dio.get('api/assistant/connections')).thenAnswer(

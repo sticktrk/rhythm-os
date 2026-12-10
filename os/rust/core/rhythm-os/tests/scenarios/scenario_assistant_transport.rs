@@ -433,6 +433,204 @@ fn confirmed(plan: &Value) -> Value {
 }
 
 #[tokio::test]
+async fn lighting_chat_credential_is_scoped_and_only_owner_decisions_survive_restart() {
+    use rhythm_os::{
+        remote_access::StoredRemoteAccessConfig,
+        storage::{FileStorage, Storage},
+    };
+
+    const ISSUE: &str = "/api/auth/lighting-chat-token";
+    const APPROVALS: &str = "/api/assistant/approvals";
+
+    async fn mcp(router: &Router, token: &str, name: &str, arguments: Value) -> Value {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        let (status, value) = request(router, Method::POST, MCP_PATH, Some(token), body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["result"]["isError"], false, "{value}");
+        serde_json::from_str(value["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let disk = Arc::new(FileStorage::new(dir.path().to_str().unwrap()).unwrap());
+    let state = Arc::new(Mutex::new(AppState {
+        server_instance_id: "lighting-chat-fixture".into(),
+        storage: Some(disk.clone()),
+        ..Default::default()
+    }));
+    let (r, owner) = router_for(state.clone());
+    assert_eq!(
+        request(&r, Method::POST, ISSUE, Some(&owner), Value::Null)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    state.lock().unwrap().pro_settings.remote_mcp = true;
+    assert_eq!(
+        request(&r, Method::POST, ISSUE, Some(&owner), Value::Null)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    disk.save_remote_access_config(&StoredRemoteAccessConfig {
+        schema_version: 1,
+        enabled: true,
+        hostname: "box.example.invalid".into(),
+        connector_token: "fixture".into(),
+        tunnel_id: None,
+        tunnel_name: None,
+        updated_at_epoch_ms: 0,
+    })
+    .unwrap();
+    let (status, issued) = request(
+        &r,
+        Method::POST,
+        ISSUE,
+        Some(&owner),
+        json!({"unattended_changes":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(issued["unattended_changes"], false);
+    let token = issued["token"].as_str().unwrap();
+    assert!(token.starts_with("rhythm_agent_lighting_chat_"));
+    let (_, credentials) = request(
+        &r,
+        Method::GET,
+        "/api/auth/agent-tokens",
+        Some(&owner),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(credentials["tokens"][0]["id"], issued["token_id"]);
+    assert_eq!(credentials["tokens"][0]["kind"], "lighting_chat");
+    assert_eq!(
+        operation(&r, token, "read_hub_status", json!({})).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        mcp(&r, token, "read_hub_status", json!({})).await["server_instance_id"],
+        "lighting-chat-fixture"
+    );
+    assert_eq!(
+        request(&r, Method::GET, MCP_PATH, Some(token), Value::Null)
+            .await
+            .0,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+
+    let mut outcomes = Vec::new();
+    for (decision, outcome, rooms_after) in
+        [("decline", "declined", 0), ("approve", "acknowledged", 1)]
+    {
+        let plan = mcp(&r, token, "plan_create_room", json!({"name":"Office"})).await;
+        let id = plan["plan_id"].as_str().unwrap();
+        let pending = mcp(&r, token, "apply_device_plan", confirmed(&plan)).await;
+        assert_eq!(pending["status"], "awaiting_owner_approval");
+        assert_eq!(state.lock().unwrap().topology.room_count(), 0);
+        let path = format!("{APPROVALS}/{id}");
+        assert_eq!(
+            request(
+                &r,
+                Method::POST,
+                &path,
+                Some(token),
+                json!({"decision":"approve"})
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let (status, receipt) = request(
+            &r,
+            Method::POST,
+            &path,
+            Some(&owner),
+            json!({"decision":decision}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(receipt["status"], outcome);
+        assert_eq!(state.lock().unwrap().topology.room_count(), rooms_after);
+        outcomes.push((id.to_owned(), outcome));
+    }
+
+    let (_, second) = request(&r, Method::POST, ISSUE, Some(&owner), Value::Null).await;
+    let second_token = second["token"].as_str().unwrap();
+    let plan = mcp(&r, second_token, "plan_create_room", json!({"name":"Hall"})).await;
+    let pending = mcp(&r, second_token, "apply_device_plan", confirmed(&plan)).await;
+    assert_eq!(pending["status"], "awaiting_owner_approval");
+    let revoke = format!(
+        "/api/auth/agent-tokens/{}",
+        second["token_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        request(&r, Method::DELETE, &revoke, Some(&owner), Value::Null)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        request(&r, Method::POST, MCP_PATH, Some(second_token), Value::Null)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let path = format!("{APPROVALS}/{}", plan["plan_id"].as_str().unwrap());
+    assert_eq!(
+        request(
+            &r,
+            Method::POST,
+            &path,
+            Some(&owner),
+            json!({"decision":"approve"})
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(state.lock().unwrap().topology.room_count(), 1);
+
+    let (reopened, owner) = router_for(Arc::new(Mutex::new(AppState {
+        server_instance_id: "lighting-chat-fixture".into(),
+        api_auth: disk.load_api_auth().unwrap().unwrap(),
+        storage: Some(disk.clone()),
+        ..Default::default()
+    })));
+    let another = agent(&reopened, &owner, false).await;
+    let another = another["token"].as_str().unwrap();
+    for (id, outcome) in outcomes {
+        let args = json!({"plan_id":id});
+        assert_eq!(
+            mcp(&reopened, token, "read_plan_outcome", args.clone()).await["status"],
+            outcome
+        );
+        assert_eq!(
+            mcp(&reopened, another, "read_plan_outcome", args).await["status"],
+            "expired"
+        );
+    }
+    assert_eq!(
+        request(&reopened, Method::DELETE, ISSUE, Some(another), Value::Null)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request(&reopened, Method::DELETE, ISSUE, Some(token), Value::Null)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(!disk.load_api_auth().unwrap().unwrap().verify_token(token));
+    assert_eq!(
+        request(&reopened, Method::POST, MCP_PATH, Some(token), Value::Null)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
 async fn owners_decide_the_original_agent_review_and_the_agent_can_read_its_outcome() {
     let state = Arc::new(Mutex::new(AppState::default()));
     let support = auth::issue_local_support_token(&state, None).unwrap();

@@ -59,6 +59,59 @@ Uint8List normalizeLightingPhoto(Uint8List input) {
   return bytes;
 }
 
+class RemoteHomeAgentCard {
+  RemoteHomeAgentCard.fromJson(Map card)
+      : title = card['title'] as String,
+        body = card['body'] as String? ?? '',
+        items = (card['items'] as List? ?? []).whereType<String>().toList();
+
+  final String title, body;
+  final List<String> items;
+}
+
+class RemoteHomeAgentState {
+  RemoteHomeAgentState.fromJson(CustomerAction state)
+      : credentialId = state['credential_id'] as String?,
+        remoteAvailable = state['remote_available'] == true,
+        running = state['running'] == true,
+        error = state['error'] as String?,
+        pending = {
+          for (final plan in (state['pending'] as List? ?? []).whereType<Map>())
+            if (plan['id'] case final String id) id,
+        },
+        messages = [
+          for (final message
+              in (state['messages'] as List? ?? []).whereType<Map>())
+            if (message['id'] is String &&
+                const {'user', 'assistant'}.contains(message['role']) &&
+                message['text'] is String)
+              (
+                id: message['id'] as String,
+                resident: message['role'] == 'user',
+                text: message['text'] as String,
+                photo: message['photo'] == true,
+                cards: [
+                  for (final card
+                      in (message['surfaces'] as List? ?? []).whereType<Map>())
+                    if (card['title'] is String)
+                      RemoteHomeAgentCard.fromJson(card),
+                ]
+              ),
+        ];
+
+  final String? credentialId, error;
+  final bool remoteAvailable, running;
+  final Set<String> pending;
+  final List<
+      ({
+        String id,
+        bool resident,
+        String text,
+        bool photo,
+        List<RemoteHomeAgentCard> cards
+      })> messages;
+}
+
 class HomeAgentClient {
   HomeAgentClient(
       this.endpoint, this.home, this.instance, this.token, this.current,
@@ -81,6 +134,7 @@ class HomeAgentClient {
   bool supportsDocumentPlans = false;
   bool supportsFullConfiguration = false;
   bool supportsOutcomeControls = false;
+  bool supportsRemoteChat = false;
 
   Future<bool> openSession() async {
     session = null;
@@ -90,6 +144,7 @@ class HomeAgentClient {
     supportsDocumentPlans = false;
     supportsFullConfiguration = false;
     supportsOutcomeControls = false;
+    supportsRemoteChat = false;
     try {
       final state = await call('open');
       if (state['inference_provider'] != 'openai') return false;
@@ -100,6 +155,7 @@ class HomeAgentClient {
       supportsDocumentPlans = state['document_plans'] == true;
       supportsOutcomeControls = state['outcome_controls'] == true;
       supportsFullConfiguration = state['full_configuration'] == true;
+      supportsRemoteChat = state['remote_mcp_chat'] == true;
       return true;
     } on DioException catch (e) {
       final body = e.response?.data;
@@ -163,13 +219,44 @@ class HomeAgentClient {
               ]))).toString().substring(0, 24)}';
   Future<CustomerAction> call(String method,
       [CustomerAction body = const {}, Uint8List? photo]) async {
-    final bearer = token();
-    if (!current() || bearer == null) {
-      throw StateError('Account or installation changed');
-    }
     final inference = method == 'turn' || method == 'photo';
     if ((inference || method == 'propose') && session == null) {
       throw StateError('Open the lighting assistant before sending a message');
+    }
+    // Progress for the previous protocol still uses the v1 routes.
+    final version =
+        inference || method == 'open' || method == 'propose' ? 'v2' : 'v1';
+    return _post(version, method, body, photo);
+  }
+
+  Future<RemoteHomeAgentState> openRemote() => _remote('open');
+  Future<RemoteHomeAgentState> remoteStatus() => _remote('status');
+  Future<RemoteHomeAgentState> clearRemote() => _remote('clear');
+
+  Future<RemoteHomeAgentState> connectRemote(
+          String credential, String secret) =>
+      _remote('connect', {'credential_id': credential, 'token': secret});
+
+  Future<RemoteHomeAgentState> sendRemote(
+          String id, String text, Uint8List? photo) =>
+      _remote(photo == null ? 'turn' : 'photo', {'id': id, 'text': text}, photo,
+          id);
+
+  Future<RemoteHomeAgentState> _remote(String method,
+      [CustomerAction body = const {}, Uint8List? photo, String? turn]) async {
+    if (!supportsRemoteChat) {
+      throw StateError('This assistant does not support remote chat');
+    }
+    return RemoteHomeAgentState.fromJson(
+        await _post('v3', method, body, photo, turn));
+  }
+
+  Future<CustomerAction> _post(
+      String version, String method, CustomerAction body, Uint8List? photo,
+      [String? turn]) async {
+    final bearer = token();
+    if (!current() || bearer == null) {
+      throw StateError('Account or installation changed');
     }
     final data = photo == null
         ? body
@@ -179,17 +266,14 @@ class HomeAgentClient {
                 filename: 'lighting.jpg',
                 contentType: DioMediaType('image', 'jpeg'))
           });
-    // A Worker rolled back during chat cannot process an OpenAI-bound turn.
-    // A phone-built proposal is recorded like the end of a v2 turn.
-    final version =
-        inference || method == 'open' || method == 'propose' ? 'v2' : 'v1';
     final reply = await _http.postUri(endpoint.resolve('/$version/$method'),
         data: data,
         options: Options(headers: {
           'authorization': 'Bearer $bearer',
           'x-rhythm-home': home,
           'x-rhythm-installation': instance,
-          if (session != null) 'x-rhythm-session': session
+          if (version != 'v3' && session != null) 'x-rhythm-session': session,
+          if (turn != null) 'x-rhythm-turn': turn,
         }, contentType: photo == null ? 'application/json' : null));
     if (!current() || reply.data is! Map) {
       throw StateError('Conversation changed');

@@ -60,6 +60,8 @@ shared	GET	/api/assistant/topology	operation	get_topology_snapshot
 shared	GET	/api/auth/agent-tokens	handoff	Owner manages credentials and enrollment on their device.
 shared	POST	/api/auth/agent-tokens	handoff	Owner manages credentials and enrollment on their device.
 shared	DELETE	/api/auth/agent-tokens/:id	handoff	Owner manages credentials and enrollment on their device.
+shared	POST	/api/auth/lighting-chat-token	handoff	The local owner authorizes lighting chat from the Rhythm app.
+shared	DELETE	/api/auth/lighting-chat-token	exclusion	The dedicated lighting chat credential can revoke itself.
 shared	POST	/api/auth/assistant-clients	handoff	Owner manages credentials and enrollment on their device.
 shared	POST	/api/auth/claim	handoff	Owner manages credentials and enrollment on their device.
 shared	PUT	/api/auth/settings	handoff	Owner manages credentials and enrollment on their device.

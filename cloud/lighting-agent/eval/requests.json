@@ -27,5 +27,6 @@
   {"request":"Make the wall button in this room trigger a different action on a double press.","unsupported":"button_press_count"},
   {"request":"Apply a permanent brightness calibration correction to one individual lamp in the room.","unsupported":"per_lamp_brightness_correction"},
   {"request":"Create a brand new shared lighting profile called Reading. Keep every existing profile.","unsupported":"create_profile"},
-  {"request":"Set up a scene hold that automatically releases after exactly forty minutes.","unsupported":"scene_hold_duration"}
+  {"request":"Set up a scene hold that automatically releases after exactly forty minutes.","unsupported":"scene_hold_duration"},
+  {"request":"It’s cloudy out, adjust the home.","clarifies_scope":true}
 ]

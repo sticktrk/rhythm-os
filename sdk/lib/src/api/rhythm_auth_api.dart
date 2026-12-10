@@ -394,6 +394,16 @@ class RhythmAuthApi {
     return (id: data['token_id'] as String, token: data['token'] as String);
   }
 
+  /// Issue a dedicated, approval-only MCP credential on the local owner connection.
+  Future<({String id, String token})> createLightingChatCredential() async {
+    final response = await _dio.post<Map<String, dynamic>>(
+      'api/auth/lighting-chat-token',
+      options: Options(followRedirects: false),
+    );
+    final data = response.data!;
+    return (id: data['token_id'] as String, token: data['token'] as String);
+  }
+
   Future<RhythmAssistantClientRegistration> registerAssistantClient(
       {bool unattendedChanges = false}) async {
     final response = await _dio.post('api/auth/assistant-clients',

@@ -1,10 +1,72 @@
 # Resident lighting agent
 
+## Hosted Remote MCP chat
+
+When the Worker advertises `remote_mcp_chat` at `POST /v2/open`, supported
+apps use v3 for the selected installation. The phone posts a text or photo
+turn and polls `POST /v3/status` for the saved replies. The Worker runs the
+Cloudflare Agents SDK chat and discovers operation schemas and guidance from
+the selected hub's MCP server. Chat continues if the app goes into the
+background. The app resumes it when reopened. Chat expires after seven days of inactivity.
+The v3 allowance is one quota
+reservation per turn, with an eight-call limit and an 80-second deadline.
+
+The hub requires a managed Remote access tunnel, Remote MCP and a dedicated
+assistant credential issued by the local owner. Supabase resolves the
+registered tunnel and rechecks the signed-in resident and installation
+before each MCP request. The Worker stores the dedicated credential
+encrypted. The hub computes previews and requires owner approval before
+persistent writes. The app shows pending plans and submits the owner's
+decision to the hub. The next status request reads that result from the hub
+and saves it in the conversation. Clear chat detaches the credential and
+erases saved messages. Account erasure clears indexed v3 conversations.
+
+Set `REMOTE_MCP_CHAT=true` and configure `CHAT_CREDENTIAL_KEY` as a Worker
+secret containing a base64-encoded random 32-byte key to enable v3. Deploy
+the updated Supabase access function and supported hub firmware before
+enabling it. For a Cloudflare Workers Paid deployment, an optional
+`WORKER_LOADER` binding enables Code Mode. Generated code runs in an isolated
+Worker with network access disabled and can invoke the same scoped hub tools.
+[Dynamic Workers availability](https://developers.cloudflare.com/dynamic-workers/pricing/)
+
+## Logging and replay
+
+Set `RHYTHM_AI_GATEWAY_URL` to
+`https://gateway.ai.cloudflare.com/v1/<account>/<gateway>/openai`. Set
+`RHYTHM_AI_GATEWAY_TOKEN` as a Worker secret for an authenticated gateway.
+Without a gateway URL the Worker calls OpenAI directly. The Worker sends
+requests with payload logging enabled and caches bypassed. AI Gateway
+metadata carries the turn ID, account ID, conversation, route, call number
+and Worker version. Workers Logs use structured request and outcome events.
+Automatic invocation logs are disabled because they can collect headers and
+request metadata.
+
+Model request and response logs can include chats, photos, room and scene
+names, offered tools, and tool results. Gateway retention and deletion are
+separate from the Worker's clear-chat or account-erasure path. New gateway
+accounts follow Workers Logs limits of up to seven days and 256 KB per log.
+Check the configured account's policy and verify the complete request and
+response for a representative photo turn and a read follow-up before broad
+rollout. Photo payloads and long requests may exceed the gateway limit.
+[AI Gateway limits](https://developers.cloudflare.com/ai-gateway/reference/limits/) ·
+[Workers Logs limits](https://developers.cloudflare.com/workers/observability/logs/workers-logs/#limits)
+
+From this directory, set `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_AI_GATEWAY_ID`,
+`CLOUDFLARE_AI_GATEWAY_READ_TOKEN` (AI Gateway Read), and `OPENAI_API_KEY` in
+your shell, then run `npm run replay -- <turn-id>`. Set `RHYTHM_CHAT_MODEL`
+to compare a different model. Replay uses the current prompt with each
+recorded model call's input, tools and previous results. It reports changed
+decision fields and never calls the home. Keep raw conversations in the
+authorized gateway. Curate synthetic or sanitized regression cases in
+`eval/`.
+
+## Compatibility with v2
+
 Flutter discovers this Worker through the authenticated `lighting-agent-access` Edge Function. The phone resolves household names to scoped references and handles hub previews, approval, execution and readback. The Worker holds the public Supabase key. Supabase verifies the resident, the selected installation and membership on each request and reserves the existing daily lighting-chat allowance before inference.
 
 The Cloudflare Agents SDK stores bounded progress in a SQLite Durable Object for each resident and installation. Clearing the conversation rotates its session and opaque target references. Concurrent phones share the same reviewed plan. Each step has one execution claim. A lost acknowledgement can be inspected from either phone. Read progress using `POST /v1/status` after reconnecting. Account deletion queues erasure through a resident-owned object index. Inactivity expires progress after seven days.
 
-OpenAI GPT-6.2 Sol powers lighting conversations, room lookup, scene palettes and photo interpretation through the Responses API. The Worker sends recent messages, selected display names and relevant lighting readings with `store: false`. For optional JPEGs sent to `POST /v2/photo`, it decodes and re-encodes the image before including it in the same request. The phone holds the transcript, and the conversation object stores structured outcomes. [OpenAI model details](https://developers.openai.com/api/docs/models/gpt-6.2-sol)
+OpenAI GPT-6.2 Sol powers lighting conversations, room lookup, scene palettes and photo interpretation through the Responses API. The Worker sends recent messages, selected display names and relevant lighting readings with `store: false`. For optional JPEGs sent to `POST /v2/photo`, it decodes and re-encodes the image before including it in the same request. In v2 the phone holds the transcript, and the conversation object stores structured outcomes. [OpenAI model details](https://developers.openai.com/api/docs/models/gpt-6.2-sol)
 
 ## Hub plans and engine evaluations
 
@@ -14,7 +76,15 @@ A Worker that advertises `full_configuration` accepts the selected lighting docu
 
 The durable object retains plan arguments and outcomes for review and recovery. A reviewed change can include a name required by the change. Ordinary read documents, display-name lists, model prose and transcripts stay out of durable progress. Model-reported unsupported requests contribute only an enumerated capability category to the `lighting_engine_backlog` Analytics Engine dataset. The phone and Worker share the lighting-field allowlist in the public control catalog at `GET /a2ui/catalog/v1.json`.
 
-Run `npm run eval` with a Worker-compatible Node installation, the Rust workspace toolchain, and `OPENAI_API_KEY` in the environment. The live suite offers the installed hub contract to the production planner, executes accepted plans in a synthetic two-room home and grades simulated brightness and colour, room isolation, motion and Off preferences, mode transitions, scene holds, selection of saved scenes by their configured outputs, lamp-level Home Assistant diagnosis and unsupported requests. Use `RHYTHM_CHAT_MODEL` to evaluate an alternate model. The live suite spends provider tokens, so it runs only when someone starts it: no workflow, release command or deploy runs it. Run it locally after changing the prompt, model settings, guidance, controls or grading inputs, and before deploying those changes. Run `npm run deploy` to publish the Worker; `npm run deploy -- --dry-run` bundles without uploading. Building, deploying and running pull request tests use fixtures without a provider credential.
+Run `npm run eval` with Node 24+, the Rust toolchain and `OPENAI_API_KEY` in
+the environment. The live evaluation uses synthetic rooms and scenes, tests
+the v2 planner and grades model behavior against the current hub contract.
+The v3 cases cover cloudy-day scope, described rooms, whole-home scenes,
+palette design, exclusions, multiple rooms and a synthetic photo.
+`RHYTHM_CHAT_MODEL` selects the candidate. `npm run deploy` runs the live
+suite before publishing. `npm run deploy -- --dry-run` bundles without
+contacting the model or publishing. Pull request tests use fixtures and
+require no provider credential.
 
 ## Finding a room in conversation
 

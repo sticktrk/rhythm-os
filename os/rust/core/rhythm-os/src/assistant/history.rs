@@ -33,6 +33,8 @@ pub struct Change {
     // Reverting a change is never easier than making it.
     #[serde(default)]
     owner_approval: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lighting_chat_credential: Option<String>,
 }
 
 fn storage_error() -> LightAssistantError {
@@ -66,13 +68,7 @@ fn save(app: &mut AppState, entries: Vec<Change>) -> Result<(), LightAssistantEr
     Ok(())
 }
 
-pub(super) fn begin(
-    app: &mut AppState,
-    id: &str,
-    origin: &str,
-    preview: &Value,
-    owner_approval: bool,
-) -> Result<(), LightAssistantError> {
+fn push(app: &mut AppState, entry: Change) -> Result<(), LightAssistantError> {
     let mut entries = history(app)?.to_vec();
     if entries.len() >= LIMIT {
         // Never evict an in-flight review. Interrupted entries from a previous
@@ -88,7 +84,19 @@ pub(super) fn begin(
             })?;
         entries.remove(oldest);
     }
-    entries.push(Change {
+    entries.push(entry);
+    save(app, entries)
+}
+
+pub(super) fn begin(
+    app: &mut AppState,
+    id: &str,
+    origin: &str,
+    preview: &Value,
+    owner_approval: bool,
+    lighting_chat_credential: Option<&str>,
+) -> Result<(), LightAssistantError> {
+    let entry = Change {
         change_id: id.into(),
         installation: app.server_instance_id.clone(),
         operation: origin.into(),
@@ -114,8 +122,47 @@ pub(super) fn begin(
             .unwrap_or_default(),
         inverse: None,
         owner_approval,
-    });
-    save(app, entries)
+        lighting_chat_credential: lighting_chat_credential.map(str::to_owned),
+    };
+    push(app, entry)
+}
+
+pub(super) fn decline_lighting_chat(
+    app: &mut AppState,
+    id: &str,
+    origin: &str,
+    credential: &str,
+) -> Result<(), LightAssistantError> {
+    let entry = Change {
+        change_id: id.into(),
+        installation: app.server_instance_id.clone(),
+        operation: origin.into(),
+        applied_at_epoch_ms: current_epoch_ms(),
+        status: "declined".into(),
+        room_id: None,
+        before: Value::Null,
+        inverse: None,
+        owner_approval: true,
+        lighting_chat_credential: Some(credential.into()),
+    };
+    push(app, entry)
+}
+
+pub(super) fn lighting_chat_outcome(
+    app: &mut AppState,
+    id: &str,
+    credential: &str,
+) -> Result<Option<Value>, LightAssistantError> {
+    let installation = app.server_instance_id.clone();
+    Ok(history(app)?
+        .iter()
+        .rev()
+        .find(|entry| {
+            entry.change_id == id
+                && entry.installation == installation
+                && entry.lighting_chat_credential.as_deref() == Some(credential)
+        })
+        .map(|entry| json!({"plan_id":id,"status":entry.status})))
 }
 
 fn inverse(origin: &str, p: &Value, result: &Value) -> Option<Inverse> {
@@ -370,7 +417,13 @@ pub(super) fn finish(
                 entry.inverse = inverse(&entry.operation, preview, receipt);
             }
         }
-        Err(error) if !error.mutation_may_have_applied => entries.retain(|e| e.change_id != id),
+        Err(error) if !error.mutation_may_have_applied => {
+            if entry.lighting_chat_credential.is_some() {
+                entry.status = "failed".into();
+            } else {
+                entries.retain(|e| e.change_id != id);
+            }
+        }
         Err(_) => {}
     }
     save(app, entries)
@@ -381,7 +434,11 @@ pub(super) fn list(app: &mut AppState) -> Result<Value, LightAssistantError> {
     let mut entries: Vec<_> = history(app)?
         .iter()
         .rev()
-        .filter(|e| e.installation == installation)
+        .filter(|e| {
+            e.installation == installation
+                && !(e.lighting_chat_credential.is_some()
+                    && matches!(e.status.as_str(), "declined" | "failed"))
+        })
         .collect();
     entries.sort_by_key(|e| std::cmp::Reverse(e.applied_at_epoch_ms));
     Ok(
@@ -458,9 +515,9 @@ mod tests {
         let mut app = AppState::default();
         let preview = json!({"room_id":"kitchen","before_offset_minutes":0.0,
             "before_override":{"min_brightness":12}});
-        begin(&mut app, "c1", "plan_room_tuning", &preview, false).unwrap();
+        begin(&mut app, "c1", "plan_room_tuning", &preview, false, None).unwrap();
         let offset = json!({"room_id":"kitchen","before_offset_minutes":-30.0});
-        begin(&mut app, "c2", "plan_room_offset", &offset, false).unwrap();
+        begin(&mut app, "c2", "plan_room_offset", &offset, false, None).unwrap();
         let entries = history(&mut app).unwrap();
         assert_eq!(entries[0].before, json!({"min_brightness":12}));
         assert_eq!(entries[1].before, json!(-30.0));

@@ -1,4 +1,4 @@
-import { Agent } from "agents";
+import { Agent, getAgentByName } from "agents";
 import { DurableObject } from "cloudflare:workers";
 import { z } from "zod";
 import { id, type Step } from "./planner.ts";
@@ -272,9 +272,9 @@ export class ConversationIndex extends DurableObject<Env> {
     db.exec(
       "CREATE TABLE IF NOT EXISTS threads(name TEXT PRIMARY KEY, touched INTEGER NOT NULL)",
     );
-    db.exec("DELETE FROM threads WHERE touched < ?", Date.now() - week);
+    db.exec("DELETE FROM threads WHERE name NOT LIKE 'v3:%' AND touched < ?", Date.now() - week);
     db.exec("INSERT OR REPLACE INTO threads VALUES (?,?)", name, Date.now());
-    if ((await this.ctx.storage.getAlarm()) === null)
+    if (!name.startsWith("v3:") && (await this.ctx.storage.getAlarm()) === null)
       await this.ctx.storage.setAlarm(Date.now() + week);
     return true;
   }
@@ -289,10 +289,11 @@ export class ConversationIndex extends DurableObject<Env> {
       db.exec(
         "CREATE TABLE IF NOT EXISTS threads(name TEXT PRIMARY KEY, touched INTEGER NOT NULL)",
       );
-      db.exec("DELETE FROM threads WHERE touched < ?", Date.now() - week);
-      if (db.exec("SELECT name FROM threads LIMIT 1").toArray().length)
+      db.exec("DELETE FROM threads WHERE name NOT LIKE 'v3:%' AND touched < ?", Date.now() - week);
+      if (db.exec("SELECT name FROM threads WHERE name NOT LIKE 'v3:%' LIMIT 1").toArray().length)
         await this.ctx.storage.setAlarm(Date.now() + week);
-      else await this.ctx.storage.deleteAll();
+      else if (!db.exec("SELECT name FROM threads LIMIT 1").toArray().length)
+        await this.ctx.storage.deleteAll();
       return;
     }
     db.exec(
@@ -301,7 +302,14 @@ export class ConversationIndex extends DurableObject<Env> {
     for (const { name } of db
       .exec<{ name: string }>("SELECT name FROM threads")
       .toArray()) {
-      await this.env.CONVERSATIONS.getByName(name).erase();
+      if (name.startsWith("v3:")) {
+        if (this.env.REMOTE_CONVERSATIONS) {
+          const agent = await getAgentByName(this.env.REMOTE_CONVERSATIONS, name.slice(3));
+          await agent.eraseAccount();
+        }
+      } else {
+        await this.env.CONVERSATIONS.getByName(name).erase();
+      }
       db.exec("DELETE FROM threads WHERE name=?", name);
     }
     // Keep the account closed while deletion and any in-flight requests settle.
