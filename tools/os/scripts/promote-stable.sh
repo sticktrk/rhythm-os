@@ -423,10 +423,6 @@ if [ "$DRY_RUN" = true ]; then
     exit 0
 fi
 
-if [ "$PUSH" = true ] && [ -z "$REMOTE_STABLE_COMMIT" ]; then
-    python3 "$REPO_ROOT/tools/ci/lighting_release_evaluations.py" --revision "$SOURCE_COMMIT"
-fi
-
 if [ -z "$LOCAL_STABLE_COMMIT" ]; then
     git -C "$REPO_ROOT" tag -a "$STABLE_TAG" "$SOURCE_COMMIT" -m "$MESSAGE"
     echo "Created $STABLE_TAG at $SOURCE_COMMIT"

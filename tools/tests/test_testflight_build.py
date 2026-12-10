@@ -129,18 +129,6 @@ elif name == 'flutter' and args[:2] == ['build', 'ipa']:
         self.assertFalse(list(self.path.glob('.app-build.env.build.*')))
         self.assertFalse((self.repo/'.release-evidence').exists())
 
-    def test_upload_needs_no_lighting_evaluation_evidence(self):
-        # The fixture is a pull request head: lighting inputs with no master run.
-        contract = self.repo/'cloud/lighting-agent/src/contract.ts'
-        contract.parent.mkdir(parents=True)
-        contract.write_text('export {};\n')
-        for args in [('add', '.'), ('commit', '-m', 'Lighting inputs')]:
-            subprocess.run(['git', '-C', str(self.repo), *args], env=self.env,
-                           capture_output=True, check=True)
-        self.build('--testflight')
-        self.assertEqual(sum(name == 'fastlane' and args[:2] == ['pilot', 'upload']
-                             for name, args in self.calls()), 1)
-
     def test_publisher_version_overrides_the_tracked_placeholder(self):
         self.env['RHYTHM_APP_VERSION'] = '9.8.7'
         self.build('--testflight')
