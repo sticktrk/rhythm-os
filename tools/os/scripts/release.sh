@@ -699,6 +699,10 @@ if [ "$DRY_RUN" = true ]; then
     exit 0
 fi
 
+if [ "$PUSH" = true ] || [ "$UPLOAD" = true ]; then
+    python3 "$REPO_ROOT/tools/ci/lighting_release_evaluations.py"
+fi
+
 if [ "$SKIP_BUILDER_REFRESH" = false ]; then
     echo "Refreshing builder image ..."
     "$SCRIPT_DIR/build/refresh-builder-image.sh" --push

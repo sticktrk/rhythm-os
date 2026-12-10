@@ -1046,6 +1046,7 @@ else
             if [ -n "$TESTFLIGHT_CHANGELOG" ]; then
                 TESTFLIGHT_UPLOAD_ARGS+=(--changelog "$TESTFLIGHT_CHANGELOG")
             fi
+            python3 "$REPO_ROOT/tools/ci/lighting_release_evaluations.py"
             fastlane pilot upload "${TESTFLIGHT_UPLOAD_ARGS[@]}"
             write_store_build_receipt \
                 app-store-connect testflight "$IPA_FILE" "$RESOLVED_BUILD_NUMBER"
@@ -1238,6 +1239,7 @@ else
                     set -e
                 }
 
+                python3 "$REPO_ROOT/tools/ci/lighting_release_evaluations.py"
                 echo "Uploading: $AAB_FILE"
                 run_supply completed
 

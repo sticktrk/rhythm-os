@@ -9,7 +9,7 @@ use rhythm_os::axum_router::api_routes;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-async fn operation(hub: &TestHarness, id: &str, args: Value) -> (u16, Value) {
+pub(super) async fn operation(hub: &TestHarness, id: &str, args: Value) -> (u16, Value) {
     let response = api_routes()
         .with_state(hub.state.clone())
         .oneshot(
@@ -25,7 +25,7 @@ async fn operation(hub: &TestHarness, id: &str, args: Value) -> (u16, Value) {
     (status, serde_json::from_slice(&body).unwrap())
 }
 
-fn installation() -> (TestHarness, String, String) {
+pub(super) fn installation() -> (TestHarness, String, String) {
     let (rooms, devices) = rooms_with_lights(&[("kitchen", "Kitchen"), ("hall", "Hall")]);
     let h = TestHarness::new_at(17., 170).with_discovery(rooms, devices);
     h.sync();
@@ -76,7 +76,7 @@ async fn room_controls_survive_runtime_bootstrap() {
         ("adjust_room_brightness", json!({"delta_percent":-5})),
         ("adjust_room_warmth", json!({"kelvin":3000})),
         ("step_room_curve", json!({"direction":"down"})),
-        ("set_room_offset", json!({"offset_minutes":-45})),
+        ("plan_room_offset", json!({"offset_minutes":-45})),
         (
             "return_room_to_schedule",
             json!({"behavior":"reset_offsets"}),
@@ -86,6 +86,28 @@ async fn room_controls_survive_runtime_bootstrap() {
         args["room_id"] = json!(kitchen);
         let (status, result) = operation(&h, id, args).await;
         assert_eq!(status, 200, "{id}: {result}");
+        if id == "plan_room_offset" {
+            assert_eq!(
+                operation(
+                    &h,
+                    "set_room_offset",
+                    json!({"room_id":kitchen,"offset_minutes":-45})
+                )
+                .await
+                .0,
+                404
+            );
+            assert_eq!(
+                operation(
+                    &h,
+                    "apply_room_offset",
+                    json!({"plan_id":result["plan_id"],"confirmed":true})
+                )
+                .await
+                .0,
+                200
+            );
+        }
         let runtime = h.state.lock().unwrap().hub_runtime().unwrap();
         let before = runtime.engine_node_snapshot(&kitchen).unwrap();
         for node in runtime.engine_all_node_snapshots() {
@@ -98,6 +120,276 @@ async fn room_controls_survive_runtime_bootstrap() {
             "{id}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preview_apply_and_clear_a_room_profile_document() {
+    let (h, kitchen, hall) = installation();
+    let profile = h.config();
+    let plan_args =
+        |doc: Value| json!({"room_id":kitchen,"profile_id":profile.id,"profile_override":doc});
+    let plan = "plan_room_profile_override";
+    let apply = "apply_room_profile_override";
+    assert_eq!(
+        operation(&h, plan, plan_args(json!({"min_brightness":101})))
+            .await
+            .0,
+        400
+    );
+    let (status, preview) = operation(
+        &h,
+        plan,
+        plan_args(json!({"min_color_temp":2200,"min_brightness":35})),
+    )
+    .await;
+    assert_eq!(status, 200, "{preview}");
+    assert!(preview["before_override"].is_null());
+    let day = preview["day_comparison"]["samples"].as_array().unwrap();
+    assert_eq!(day.len(), 48);
+    assert!(day
+        .iter()
+        .all(|pair| pair["after"]["brightness"].as_u64().unwrap() >= 35));
+    let midnight = json!({"room_id":kitchen,"hour":0});
+    let read = "sample_room_curve";
+    assert_eq!(
+        operation(&h, read, midnight.clone()).await.1["brightness"],
+        day[0]["before"]["brightness"]
+    );
+    let hall_before = operation(&h, read, json!({"room_id":hall,"hour":0}))
+        .await
+        .1;
+    assert_eq!(
+        operation(
+            &h,
+            apply,
+            json!({"plan_id":preview["plan_id"],"confirmed":true})
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        operation(&h, read, midnight.clone()).await.1["brightness"],
+        day[0]["after"]["brightness"]
+    );
+    assert_eq!(
+        operation(&h, read, json!({"room_id":hall,"hour":0}))
+            .await
+            .1,
+        hall_before
+    );
+    let (_, clear) = operation(&h, plan, plan_args(Value::Null)).await;
+    assert_eq!(clear["before_override"], preview["after_override"]);
+    assert_eq!(
+        operation(
+            &h,
+            apply,
+            json!({"plan_id":clear["plan_id"],"confirmed":true})
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        operation(&h, read, midnight).await.1["brightness"],
+        day[0]["before"]["brightness"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_room_or_profile_saves_leave_the_reviewed_configuration_in_place() {
+    use rhythm_os::storage::FileStorage;
+    let (h, kitchen, _) = installation();
+    let previous = h.config();
+    let directory = tempfile::tempdir().unwrap();
+    h.state.lock().unwrap().storage = Some(std::sync::Arc::new(
+        FileStorage::new(directory.path().to_str().unwrap()).unwrap(),
+    ));
+    // A directory at the destination makes the atomic rename fail while the journal remains writable.
+    std::fs::create_dir(directory.path().join("rooms.json")).unwrap();
+    let (_, plan) = operation(
+        &h,
+        "plan_room_tuning",
+        json!({"room_id":kitchen,"setting":"minimum_brightness","value":34}),
+    )
+    .await;
+    let (status, _) = operation(
+        &h,
+        "apply_room_tuning",
+        json!({"plan_id":plan["plan_id"],"confirmed":true}),
+    )
+    .await;
+    assert_ne!(status, 200);
+    let (_, view) = operation(&h, "explain_room_output", json!({"room_id":kitchen})).await;
+    assert_eq!(view["minimum_brightness"], previous.min_brightness);
+
+    std::fs::create_dir(directory.path().join("light_profiles.json")).unwrap();
+    let mut next = previous.clone();
+    next.min_brightness = 36;
+    let (_, plan) = operation(
+        &h,
+        "plan_profile_edit",
+        json!({"profile_id":next.id,"profile":next}),
+    )
+    .await;
+    let (status, _) = operation(
+        &h,
+        "apply_profile_edit",
+        json!({"plan_id":plan["plan_id"],"confirmed":true}),
+    )
+    .await;
+    assert_ne!(status, 200);
+    assert_eq!(h.config(), previous);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mode_edits_preserve_other_defaults_and_day_preview_resolves_sleep_boundaries() {
+    use rhythm_core::{
+        ModeConfig, ModeTransitionConfig, ModeTransitionTime, ModeTransitionTrigger, RhythmMode,
+        RoomModeDefault, RoomModeState,
+    };
+    let (h, kitchen, _) = installation();
+    let sleep = ModeConfig {
+        room_defaults: vec![RoomModeDefault {
+            room_id: kitchen.clone(),
+            state: RoomModeState::HardOff,
+        }],
+        ..ModeConfig::default_for_mode(RhythmMode::Sleep)
+    };
+    h.set_mode_configs(vec![sleep.clone()]);
+    let (status, plan) = operation(
+        &h,
+        "plan_mode_settings_edit",
+        json!({"modes":[ModeConfig::default_for_mode(RhythmMode::Day)]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{plan}");
+    assert!(plan["after"].as_array().unwrap().contains(&json!(sleep)));
+    assert_eq!(
+        operation(
+            &h,
+            "apply_mode_settings_edit",
+            json!({"confirmed":true,"plan_id":plan["plan_id"]})
+        )
+        .await
+        .0,
+        200
+    );
+
+    let rule = ModeTransitionConfig::new(RhythmMode::Day, RhythmMode::Sleep, 0)
+        .with_id("evening_transition")
+        .with_trigger(ModeTransitionTrigger::Scheduled(
+            ModeTransitionTime::from_hour_minute(22, 30).unwrap(),
+        ));
+    let mut document = json!(rule);
+    document.as_object_mut().unwrap().remove("trigger_enabled");
+    let (status, plan) = operation(
+        &h,
+        "plan_mode_transitions_edit",
+        json!({"transitions":[document]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{plan}");
+    assert_eq!(plan["after"][0]["trigger_enabled"], true);
+    assert_eq!(
+        operation(
+            &h,
+            "apply_mode_transitions_edit",
+            json!({"confirmed":true,"plan_id":plan["plan_id"]})
+        )
+        .await
+        .0,
+        200
+    );
+
+    let (status, plan) = operation(
+        &h,
+        "plan_room_tuning",
+        json!({"room_id":kitchen,"setting":"minimum_brightness","value":40}),
+    )
+    .await;
+    assert_eq!(status, 200, "{plan}");
+    let samples = plan["day_comparison"]["samples"].as_array().unwrap();
+    assert_eq!(samples[44]["hour"], 22.);
+    assert_eq!(samples[44]["after"]["state"], "active");
+    assert_eq!(samples[45]["hour"], 22.5);
+    assert_eq!(samples[45]["after"]["state"], "hard_off");
+    assert_eq!(samples[45]["after"]["brightness"], 0);
+    assert_eq!(h.state.lock().unwrap().active_mode, RhythmMode::Day);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bedtime_default_and_schedule_previews_project_distinct_before_and_after_days() {
+    use rhythm_core::{
+        ModeConfig, ModeTransitionConfig, ModeTransitionTime, ModeTransitionTrigger, RhythmMode,
+        RoomModeDefault, RoomModeState,
+    };
+    let (h, room, hall) = installation();
+    let mut bedtime = ModeTransitionConfig::new(RhythmMode::Day, RhythmMode::Sleep, 0)
+        .with_id("bedtime")
+        .with_trigger(ModeTransitionTrigger::Scheduled(
+            ModeTransitionTime::from_hour_minute(22, 30).unwrap(),
+        ));
+    bedtime.trigger_enabled = true;
+    h.state
+        .lock()
+        .unwrap()
+        .set_mode_transition_configs([bedtime.clone()]);
+    h.set_mode_configs(vec![ModeConfig {
+        room_defaults: vec![RoomModeDefault {
+            room_id: room.clone(),
+            state: RoomModeState::Active,
+        }],
+        ..ModeConfig::default_for_mode(RhythmMode::Sleep)
+    }]);
+    let (status, plan) = operation(
+        &h,
+        "plan_room_mode_default_edit",
+        json!({"room_id":room,"mode":"sleep","state":"hard_off"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{plan}");
+    assert_eq!(plan["room_id"], room);
+    let chart = &plan["day_comparison"];
+    assert_eq!(chart["room_id"], room);
+    assert_eq!(chart["room_name"], "Kitchen");
+    let samples = chart["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 48);
+    assert_eq!(samples[44]["before"], samples[44]["after"]);
+    assert_eq!(samples[45]["hour"], 22.5);
+    assert_eq!(samples[45]["before"]["mode"], "sleep");
+    assert_eq!(samples[45]["before"]["state"], "active");
+    assert!(samples[45]["before"]["brightness"].as_i64().unwrap() > 0);
+    assert_eq!(samples[45]["after"]["state"], "hard_off");
+    assert_eq!(samples[45]["after"]["brightness"], 0);
+    assert_eq!(samples[45]["after"]["kelvin"], 0);
+    assert_eq!(h.state.lock().unwrap().active_mode, RhythmMode::Day);
+    assert!(!h.snapshot(&hall).unwrap().hard_off);
+    // Moving the hub-wide boundary must instead replay different modes on
+    // either side; its single example is explicitly identified as one room.
+    bedtime.trigger =
+        ModeTransitionTrigger::Scheduled(ModeTransitionTime::from_hour_minute(21, 0).unwrap());
+    let (status, schedule) = operation(
+        &h,
+        "plan_mode_transitions_edit",
+        json!({"transitions":[bedtime]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{schedule}");
+    let chart = &schedule["day_comparison"];
+    assert!(chart["room_id"] == room || chart["room_id"] == hall);
+    assert_eq!(chart["samples"][43]["before"]["mode"], "day");
+    assert_eq!(chart["samples"][43]["after"]["mode"], "sleep");
+    assert_eq!(chart["samples"].as_array().unwrap().len(), 48);
+    // A currently disabled breaker cannot produce a meaningful scheduled output preview.
+    h.state.lock().unwrap().light_breaker_enabled = false;
+    let (_, paused) = operation(
+        &h,
+        "plan_room_mode_default_edit",
+        json!({"room_id":room,"mode":"sleep","state":"hard_off"}),
+    )
+    .await;
+    assert!(paused.get("day_comparison").is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -220,6 +512,166 @@ async fn absorb_lists_every_cleared_offset_and_rejects_a_changed_neighbor_atomic
             .time_offset_minutes,
         0.
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn absorb_undo_restores_exact_offsets_and_profile_without_reviving_a_consumed_trial() {
+    use rhythm_os::storage::{FileStorage, Storage};
+    let (rooms, devices) =
+        rooms_with_lights(&[("kitchen", "Kitchen"), ("hall", "Hall"), ("den", "Den")]);
+    let h = TestHarness::new_at(17., 170).with_discovery(rooms, devices);
+    h.sync();
+    let kitchen = h.resolve("kitchen");
+    let hall = h.resolve("hall");
+    let den = h.resolve("den");
+    let dir = tempfile::tempdir().unwrap();
+    let storage = std::sync::Arc::new(FileStorage::new(dir.path().to_str().unwrap()).unwrap());
+    h.state.lock().unwrap().storage = Some(storage.clone());
+    let before = h.config();
+    h.set_room_offset(&kitchen, -15.);
+    h.set_room_offset(&hall, 25.);
+    let args = json!({"room_id":kitchen,"offset_minutes":-60});
+    let (status, other_trial) = operation(
+        &h,
+        "try_room_offset",
+        json!({"room_id":hall,"offset_minutes":20}),
+    )
+    .await;
+    assert_eq!(status, 200, "{other_trial}");
+    let (status, trial) = operation(&h, "try_room_offset", args.clone()).await;
+    assert_eq!(status, 200, "{trial}");
+    let (status, plan) = operation(&h, "plan_absorb_offset", args).await;
+    assert_eq!(status, 200, "{plan}");
+    let apply = |p: &Value| json!({"plan_id":p["plan_id"],"confirmed":true});
+    let (status, receipt) = operation(&h, "apply_absorb_offset", apply(&plan)).await;
+    assert_eq!(status, 200, "{receipt}");
+    let change = json!({"change_id":receipt["change_id"]});
+    let after = h.config();
+    assert_ne!(after, before);
+    let assert_trial_retired = || {
+        let recovered = storage.load_trial_recovery().unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(json!(recovered[0].id), other_trial["trial_id"]);
+        assert!(!h
+            .state
+            .lock()
+            .unwrap()
+            .light_scene_previews
+            .contains_key(trial["trial_id"].as_str().unwrap()));
+    };
+    assert_trial_retired();
+    // Reload the verified inverse from disk; an unaffected room acquired an offset since Absorb.
+    h.state.lock().unwrap().assistant_change_history = None;
+    h.set_room_offset(&den, 42.);
+    let mut other_profile = after.clone();
+    other_profile.min_brightness += 1;
+    h.set_config(other_profile);
+    assert_eq!(
+        operation(&h, "plan_revert_change", change.clone()).await.0,
+        409
+    );
+    h.set_config(after.clone());
+    let (status, undo) = operation(&h, "plan_revert_change", change.clone()).await;
+    assert_eq!(status, 200, "{undo}");
+    h.set_room_offset(&hall, 9.);
+    assert_eq!(
+        operation(&h, "apply_absorb_offset", apply(&undo)).await.0,
+        409
+    );
+    assert_eq!(
+        operation(&h, "plan_revert_change", change.clone()).await.0,
+        409
+    );
+    assert_eq!(h.config(), after);
+    h.set_room_offset(&hall, 0.);
+    let (status, undo) = operation(&h, "plan_revert_change", change).await;
+    assert_eq!(status, 200, "{undo}");
+    let (status, restored) = operation(&h, "apply_absorb_offset", apply(&undo)).await;
+    assert_eq!(status, 200, "{restored}");
+    assert_eq!(h.config(), before);
+    let persisted_rooms = storage.load_rooms().unwrap();
+    for (id, minutes) in [(&kitchen, -15.), (&hall, 25.), (&den, 42.)] {
+        assert_eq!(h.snapshot(id).unwrap().time_offset_minutes, minutes);
+        assert_eq!(
+            persisted_rooms.get(id).unwrap().time_offset_minutes,
+            minutes
+        );
+    }
+    assert_trial_retired();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn absorb_commit_recovers_partial_files_before_later_writes_and_restart() {
+    use rhythm_os::storage::{FileStorage, Storage};
+    let (h, kitchen, hall) = installation();
+    let dir = tempfile::tempdir().unwrap();
+    let storage = std::sync::Arc::new(FileStorage::new(dir.path().to_str().unwrap()).unwrap());
+    h.state.lock().unwrap().storage = Some(storage.clone());
+    h.set_room_offset(&hall, 30.);
+    let before = h.config();
+    let args = json!({"room_id":kitchen,"offset_minutes":-60});
+    let (status, trial) = operation(&h, "try_room_offset", args.clone()).await;
+    assert_eq!(status, 200, "{trial}");
+    let marker = dir.path().join("absorbed-lighting.json");
+    let (status, plan) = operation(&h, "plan_absorb_offset", args.clone()).await;
+    assert_eq!(status, 200, "{plan}");
+    let apply = |p: &Value| json!({"plan_id":p["plan_id"],"confirmed":true});
+    // Failure before the commit point leaves every resource, including the trial, untouched.
+    std::fs::create_dir(&marker).unwrap();
+    let (status, _) = operation(&h, "apply_absorb_offset", apply(&plan)).await;
+    assert_ne!(status, 200);
+    std::fs::remove_dir(&marker).unwrap();
+    assert_eq!(before, h.config());
+    assert_eq!(storage.load_trial_recovery().unwrap().len(), 1);
+    assert_eq!(h.snapshot(&hall).unwrap().time_offset_minutes, 30.);
+    let (status, plan) = operation(&h, "plan_absorb_offset", args).await;
+    assert_eq!(status, 200, "{plan}");
+    // The profile can be mirrored, but the second rename fails and the
+    // consumed trial is still present in the old third file at process exit.
+    let rooms_file = dir.path().join("rooms.json");
+    if rooms_file.exists() {
+        std::fs::remove_file(&rooms_file).unwrap();
+    }
+    std::fs::create_dir(&rooms_file).unwrap();
+    let (status, receipt) = operation(&h, "apply_absorb_offset", apply(&plan)).await;
+    assert_eq!(status, 200, "{receipt}");
+    assert!(marker.is_file());
+    let after = h.config();
+    assert_ne!(after, before);
+    assert_eq!(
+        storage
+            .load_rooms()
+            .unwrap()
+            .get(&hall)
+            .unwrap()
+            .time_offset_minutes,
+        0.
+    );
+    assert!(storage.load_trial_recovery().unwrap().is_empty());
+    let trial_file: Value = serde_json::from_slice(
+        &std::fs::read(dir.path().join("light-trial-recovery.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(trial_file[0]["id"], trial["trial_id"]);
+    assert!(storage.save_trial_recovery(&[]).is_err());
+    std::fs::remove_dir(&rooms_file).unwrap();
+    let reopened = FileStorage::new(dir.path().to_str().unwrap()).unwrap();
+    assert!(!marker.exists());
+    assert!(reopened.load_trial_recovery().unwrap().is_empty());
+    assert_eq!(
+        reopened
+            .load_rooms()
+            .unwrap()
+            .get(&hall)
+            .unwrap()
+            .time_offset_minutes,
+        0.
+    );
+    assert!(reopened
+        .load_light_profiles()
+        .unwrap()
+        .profiles
+        .contains(&after));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -698,6 +1150,21 @@ async fn curve_draft_and_profile_edit_preserve_other_settings_and_match_the_cano
     assert_eq!(curve["config"]["min_brightness"], 32);
     assert!(curve["solar"]["sunset"].is_number());
     assert!(curve["curve"]["hours"].as_array().unwrap().len() >= 48);
+    let (status, room_day) = operation(
+        &h,
+        "read_profile_curve",
+        json!({"view":"day","room_id":kitchen,"profile":draft}),
+    )
+    .await;
+    assert_eq!(status, 200, "{room_day}");
+    assert_eq!(
+        room_day["day_comparison"]["samples"]
+            .as_array()
+            .unwrap()
+            .len(),
+        48
+    );
+    assert_eq!(h.config(), before);
     let (_, solar) = operation(
         &h,
         "read_profile_curve",
@@ -1190,4 +1657,104 @@ async fn interrupted_trials_recover_on_restart_even_when_old_and_topology_arrive
         rhythm_os::commands::reconcile_runtime_from_state(&restarted.state).unwrap();
         assert!(spy.turn_off_calls().is_empty());
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_reviews_the_saved_room_override_and_rejects_an_intervening_edit() {
+    let (h, kitchen, _) = installation();
+    let (_, plan) = operation(
+        &h,
+        "plan_room_tuning",
+        json!({"room_id":kitchen,"setting":"minimum_brightness","value":39}),
+    )
+    .await;
+    let apply = |p: &Value| json!({"plan_id":p["plan_id"],"confirmed":true});
+    let (status, saved) = operation(&h, "apply_room_tuning", apply(&plan)).await;
+    assert_eq!(status, 200, "{saved}");
+    let change = json!({"change_id":saved["change_id"]});
+    let (status, history) = operation(&h, "read_change_history", json!({})).await;
+    assert_eq!(status, 200);
+    assert_eq!(history["changes"][0]["change_id"], saved["change_id"]);
+    assert_eq!(history["changes"][0]["can_revert"], true);
+    let (status, undo) = operation(&h, "plan_revert_change", change.clone()).await;
+    assert_eq!(status, 200, "{undo}");
+    assert_eq!(undo["before_override"]["min_brightness"], 39);
+    assert!(undo["after_override"].is_null());
+    let (_, newer) = operation(
+        &h,
+        "plan_room_tuning",
+        json!({"room_id":kitchen,"setting":"minimum_brightness","value":42}),
+    )
+    .await;
+    assert_eq!(
+        operation(&h, "apply_room_tuning", apply(&newer)).await.0,
+        200
+    );
+    assert_eq!(
+        operation(&h, "apply_room_profile_override", apply(&undo))
+            .await
+            .0,
+        409
+    );
+    assert_eq!(operation(&h, "plan_revert_change", change).await.0, 409);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_schedule_assignment_restores_global_authority() {
+    let (h, room, _) = installation();
+    let confirm = |p: &Value| json!({"plan_id":p["plan_id"],"confirmed":true});
+    let (status, plan) = operation(
+        &h,
+        "plan_schedule_assignment_edit",
+        json!({"node_id":room,"authority":"unscheduled"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{plan}");
+    let (status, receipt) = operation(&h, "apply_schedule_assignment_edit", confirm(&plan)).await;
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(
+        receipt["after"]["local_profile_settings"]["light_schedule"]["kind"],
+        "unscheduled"
+    );
+    let (status, undo) = operation(
+        &h,
+        "plan_revert_change",
+        json!({"change_id":receipt["change_id"]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{undo}");
+    let (status, restored) = operation(&h, "apply_schedule_assignment_edit", confirm(&undo)).await;
+    assert_eq!(status, 200, "{restored}");
+    assert!(restored["after"]["local_profile_settings"]["light_schedule"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_after_history_reload_restores_the_previous_scene_definition() {
+    let (h, _, _) = installation();
+    let directory = std::env::temp_dir().join(format!("rhythm-history-{}", uuid::Uuid::new_v4()));
+    let storage = rhythm_os::storage::FileStorage::new(directory.to_str().unwrap()).unwrap();
+    h.state.lock().unwrap().storage = Some(std::sync::Arc::new(storage));
+    let id = "reading-light";
+    let scene = json!({"id":id,"name":"Reading","light":{"default_output":{"brightness":55,"color":{"kind":"kelvin","kelvin":3000}}}});
+    let (_, created) = operation(
+        &h,
+        "plan_scene_edit",
+        json!({"scene_id":id,"definition":scene}),
+    )
+    .await;
+    let apply = |p: &Value| json!({"plan_id":p["plan_id"],"confirmed":true});
+    let (status, receipt) = operation(&h, "apply_scene_edit", apply(&created)).await;
+    assert_eq!(status, 200, "{receipt}");
+    h.state.lock().unwrap().assistant_change_history = None;
+    let (status, undo) = operation(
+        &h,
+        "plan_revert_change",
+        json!({"change_id":receipt["change_id"]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{undo}");
+    assert!(h.state.lock().unwrap().scenes.contains_key(id));
+    assert_eq!(operation(&h, "apply_scene_edit", apply(&undo)).await.0, 200);
+    assert!(!h.state.lock().unwrap().scenes.contains_key(id));
+    std::fs::remove_dir_all(directory).unwrap();
 }

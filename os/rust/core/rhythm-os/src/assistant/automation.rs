@@ -8,7 +8,8 @@ use crate::scenes::{HomeSceneApplyResponse, SceneDefinition};
 use crate::state::{AppState, SharedState, UpdateChannel};
 use crate::topology::InputBinding;
 use rhythm_core::{
-    LightScheduleConfig, LightScheduleOverride, ModeConfig, ModeTransitionConfig, RoomModeState,
+    LightScheduleConfig, LightScheduleOverride, ModeConfig, ModeTransitionConfig, RhythmMode,
+    RoomModeDefault, RoomModeState,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
@@ -41,7 +42,7 @@ fn text_schema() -> Value {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Edit {
+pub(super) enum Edit {
     KeepScene {
         room_id: String,
         preview_id: String,
@@ -65,6 +66,11 @@ enum Edit {
     },
     Transitions(Vec<ModeTransitionConfig>),
     Modes(Vec<ModeConfig>),
+    RoomModeDefault {
+        room_id: String,
+        mode: RhythmMode,
+        state: Option<RoomModeState>,
+    },
     Assignment {
         node: String,
         authority: String,
@@ -108,9 +114,22 @@ fn mutation_specs() -> Vec<(&'static str, &'static str, Value)> {
         &["id", "name", "light"],
         json!({"id":text,"name":text,"description":{"type":["string","null"]},"source":{"type":"object"},"light":{"type":"object","description":"A Rhythm light scene layer containing default_output, palette or entries. Read a saved scene for its full definition."},"extensions":{"type":"object"}}),
     );
+    let mode = json!({"enum":["day","sleep"]});
+    let trigger = json!({"oneOf":[
+        def(&["kind"], json!({"kind":{"const":"manual"}})),
+        def(&["kind","time"],json!({"kind":{"const":"scheduled"},"time":{"type":"string","pattern":"^([01][0-9]|2[0-3]):[0-5][0-9]$","description":"Local wall time in 24-hour form, e.g. 22:30."}})),
+        def(&["kind","event"],json!({"kind":{"const":"solar"},"event":{"enum":["sunrise","sunset","civil_twilight","nautical_twilight","astronomical_twilight"]},
+            "offset_minutes":{"type":"integer","minimum":-720,"maximum":720}}))
+    ]});
+    let transition = def(
+        &["from_mode", "to_mode", "trigger"],
+        json!({"id":text,"label":text,"from_mode":mode,"to_mode":mode,
+        "trigger":trigger,"trigger_enabled":{"type":"boolean","description":"New rules default on. Set false to pause an existing rule."},
+        "duration_ms":{"type":"object","description":"A timer such as {mode:auto} or {mode:fixed,value:500}."}}),
+    );
     let schedule_schema = def(
         &["id", "name", "transitions"],
-        json!({"id":text,"name":text,"enabled":{"type":"boolean"},"active_mode":{"enum":["day","sleep"]},"transitions":{"type":"array","maxItems":128,"items":{"type":"object"}}}),
+        json!({"id":text,"name":text,"enabled":{"type":"boolean"},"active_mode":{"enum":["day","sleep"]},"transitions":{"type":"array","maxItems":128,"items":transition}}),
     );
     let binding_schema = def(
         &["id", "source_node_id", "trigger", "action", "enabled"],
@@ -122,7 +141,8 @@ fn mutation_specs() -> Vec<(&'static str, &'static str, Value)> {
         ("scene","Create or edit one saved scene. Supply its complete light layer. To delete it, supply null. Review rooms whose Mood binding will be removed and whose lights can turn on.",def(&["scene_id","definition"],json!({"scene_id":text,"definition":nullable(scene_schema)}))),
         ("light_schedule","Create or edit one named schedule, or delete it with a null definition. Review affected rooms. A schedule still in use cannot be deleted.",def(&["schedule_id","definition"],json!({"schedule_id":text,"definition":nullable(schedule_schema)}))),
         ("input_binding","Create or edit one button binding, or delete it with a null binding. Use discovered button IDs. The before/after state includes the trigger and its mode action.",def(&["binding_id","binding"],json!({"binding_id":text,"binding":nullable(binding_schema)}))),
-        ("mode_transitions","Edit the hub's Day/Sleep transitions. Submit the full reviewed list, retaining each intended transition and its trigger enablement.",def(&["transitions"],json!({"transitions":{"type":"array","maxItems":128,"items":{"type":"object"}}}))),
+        ("mode_transitions","Edit the hub's Day/Sleep transitions. Submit the full reviewed list, retaining each intended transition and its trigger enablement.",def(&["transitions"],json!({"transitions":{"type":"array","maxItems":128,"items":transition}}))),
+        ("room_mode_default","When a mode starts, set just the selected room to the requested state. For a bedroom that must switch off at Sleep, use sleep and hard_off. A null state removes that room's default. Other rooms and profile routing are preserved.",def(&["room_id","mode","state"],json!({"room_id":text,"mode":mode,"state":{"enum":["active","mood","standby","hard_off",null]}}))),
         ("mode_settings","Edit Day/Sleep profile routing and per-room mode defaults. Review all affected rooms and changes to current light output.",def(&["modes"],json!({"modes":{"type":"array","maxItems":2,"items":{"type":"object"}}}))),
         ("schedule_assignment","Assign a room or standalone light to a named schedule, legacy global mode, or explicitly unscheduled operation. The new authority can change its power default immediately.",def(&["node_id","authority"],json!({"node_id":text,"authority":{"enum":["named","legacy","unscheduled"]},"schedule_id":text}))),
         ("schedule_override","Edit one node's named-schedule customization, or clear it with a null override. Other schedules are retained.",def(&["node_id","schedule_id","override"],json!({"node_id":text,"schedule_id":text,"override":nullable(json!({"type":"object"}))}))),
@@ -142,9 +162,9 @@ pub(super) fn operations() -> Vec<LightAssistantOperationDto> {
             OperationTier::Read,
             schema,
             if kind == "update_settings" {
-                json!({"type":"object","oneOf":[{"required":["plan_id","before","proposal","affected_rooms"]},{"required":["status","actor","instructions","server_instance_id"]}]})
+                json!({"type":"object","oneOf":[{"required":["plan_id","before","after","proposal","affected_rooms"]},{"required":["status","actor","instructions","server_instance_id"]}]})
             } else {
-                json!({"type":"object","required":["plan_id","before","proposal","affected_rooms"]})
+                json!({"type":"object","required":["plan_id","before","after","proposal","affected_rooms"]})
             },
         ));
         out.push(operation(
@@ -159,6 +179,20 @@ pub(super) fn operations() -> Vec<LightAssistantOperationDto> {
         ));
     }
     out
+}
+
+pub(super) fn set_room_mode_default(
+    config: &mut ModeConfig,
+    room_id: &str,
+    state: Option<RoomModeState>,
+) {
+    config.room_defaults.retain(|d| d.room_id != room_id);
+    if let Some(state) = state {
+        config.room_defaults.push(RoomModeDefault {
+            room_id: room_id.into(),
+            state,
+        });
+    }
 }
 
 fn room_ids(app: &AppState) -> Vec<String> {
@@ -246,8 +280,17 @@ impl Edit {
             }
             "light_schedule" => {
                 let id = str_arg(args, "schedule_id")?;
-                let definition: Option<LightScheduleConfig> = parse(&args["definition"])?;
-                if let Some(schedule) = &definition {
+                let mut definition: Option<LightScheduleConfig> = parse(&args["definition"])?;
+                if let Some(schedule) = &mut definition {
+                    if let Some(raw) = args["definition"].get("transitions") {
+                        let previous = app
+                            .light_schedules
+                            .get(&id)
+                            .map_or(&[][..], |s| s.transitions.as_slice());
+                        schedule.transitions =
+                            crate::handlers::parse_transition_edits(raw, previous)
+                                .map_err(invalid)?;
+                    }
                     if schedule.id != id {
                         return Err(invalid("Schedule ID mismatch."));
                     }
@@ -274,11 +317,29 @@ impl Edit {
                 Self::Binding { id, binding }
             }
             "mode_transitions" => {
-                let list: Vec<ModeTransitionConfig> = parse(&args["transitions"])?;
+                let list = crate::handlers::parse_transition_edits(
+                    &args["transitions"],
+                    &app.mode_transition_configs(),
+                )
+                .map_err(invalid)?;
                 if list.len() > 128 {
                     return Err(invalid("Too many transitions."));
                 }
-                Self::Transitions(rhythm_core::normalize_mode_transition_configs(list))
+                Self::Transitions(list)
+            }
+            "room_mode_default" => {
+                let state: Option<RoomModeState> = parse(
+                    args.get("state")
+                        .ok_or_else(|| invalid("Select a room default."))?,
+                )?;
+                if state.is_some_and(|s| !s.is_mode_default_target()) {
+                    return Err(invalid("Select a supported room default."));
+                }
+                Self::RoomModeDefault {
+                    room_id: str_arg(args, "room_id")?,
+                    mode: parse(&args["mode"])?,
+                    state,
+                }
             }
             "mode_settings" => {
                 let list: Vec<ModeConfig> = parse(&args["modes"])?;
@@ -286,7 +347,7 @@ impl Edit {
                     return Err(invalid("Select at most two modes."));
                 }
                 commands::validate_mode_configs(&list).map_err(invalid_model)?;
-                Self::Modes(list)
+                Self::Modes(commands::merge_mode_configs(app.mode_configs(), list))
             }
             "schedule_assignment" => {
                 let node = str_arg(args, "node_id")?;
@@ -413,6 +474,20 @@ impl Edit {
             Self::Binding { id, .. } => json!(app.topology.input_binding(id)),
             Self::Transitions(_) => json!(app.mode_transition_configs()),
             Self::Modes(_) => json!(app.mode_configs()),
+            Self::RoomModeDefault { room_id, mode, .. } => {
+                if app.topology.get(room_id).is_none()
+                    || !app.assistant_lighting_target_allowed(room_id)
+                {
+                    return Err(invalid("Select a Rhythm-managed room."));
+                }
+                let state = app
+                    .mode_configs()
+                    .iter()
+                    .find(|cfg| cfg.mode == *mode)
+                    .and_then(|cfg| cfg.room_defaults.iter().find(|d| d.room_id == *room_id))
+                    .map(|d| d.state);
+                json!({"room_id":room_id,"mode":mode,"state":state})
+            }
             Self::Breaker(_) => json!(app.light_breaker_enabled),
             Self::Runtime(_) => json!(app.light_runtime_kind.as_str()),
             Self::Updates { .. } => {
@@ -421,8 +496,96 @@ impl Edit {
             _ => unreachable!("node edits returned above"),
         })
     }
+    /// The settings that applying a plan will write. Device observations are
+    /// deliberately absent: only a subsequent read can verify emitted light.
+    fn projected_after(&self, app: &AppState, before: &Value) -> Result<Value> {
+        Ok(match self {
+            Self::Scene { definition, .. } => json!(definition),
+            Self::Binding { binding, .. } => json!(binding),
+            Self::Schedule { definition, .. } => json!(definition),
+            Self::Transitions(list) => json!(list),
+            Self::Modes(list) => json!(list),
+            Self::RoomModeDefault {
+                room_id,
+                mode,
+                state,
+            } => json!({"room_id":room_id,"mode":mode,"state":state}),
+            Self::Breaker(enabled) => json!(enabled),
+            Self::Runtime(id) => json!(id),
+            Self::Updates { auto, channel } => json!({"auto_update":auto,"update_channel":channel}),
+            Self::KeepScene {
+                preview_id,
+                scene_id,
+                ..
+            } => {
+                let preview = app.light_scene_previews.get(preview_id).ok_or_else(stale)?;
+                json!({"room_binding":scene_id,"scene":preview.draft_scene.as_ref().or_else(||app.scenes.get(scene_id))})
+            }
+            Self::HomeScene { id, target_mode } => {
+                let targets = commands::reviewed_home_scene_targets(app, *target_mode)
+                    .map_err(|e| invalid(e.to_string()))?;
+                json!({"scene_id":id,"target_mode":target_mode,"targets":targets,"requested_state":"mood"})
+            }
+            Self::Preferences {
+                node,
+                rhythm,
+                disabled,
+                standby,
+                mode,
+                profile,
+            } => {
+                let mut after = json!({"node_id":node});
+                for (key, value) in [
+                    ("rhythm_enabled", rhythm),
+                    ("disabled", disabled),
+                    ("standby_enabled", standby),
+                ] {
+                    after[key] =
+                        value.map_or_else(|| before["current"][key].clone(), |value| json!(value));
+                }
+                let mut settings: rhythm_core::RoomProfileSettings =
+                    parse(&before["current"]["local_profile_settings"])?;
+                if let Some(patch) = crate::handlers::parse_profile_settings_patch(
+                    profile.as_ref(),
+                    "profile_settings",
+                )
+                .map_err(invalid)?
+                {
+                    patch.apply_to(&mut settings);
+                    commands::validate_profile_overrides(&settings, &app.light_profile_configs)
+                        .map_err(|e| invalid(e.to_string()))?;
+                }
+                after["local_profile_settings"] = json!(settings);
+                if let Some(mode) = mode {
+                    after["requested_state"] = json!(mode);
+                }
+                after
+            }
+            Self::Assignment {
+                node,
+                authority,
+                schedule,
+            } => {
+                json!({"node_id":node, "authority":authority, "schedule_id":schedule})
+            }
+            Self::ScheduleOverride {
+                node,
+                schedule,
+                value,
+            } => {
+                let base = app.light_schedules.get(schedule).ok_or_else(stale)?;
+                let effective = value
+                    .as_ref()
+                    .map(|change| change.apply_to(base))
+                    .transpose()
+                    .map_err(invalid)?
+                    .unwrap_or_else(|| base.clone());
+                json!({"node_id":node,"schedule_id":schedule,"override":value,"effective_schedule":effective})
+            }
+        })
+    }
     fn affected_rooms(&self, app: &AppState) -> Vec<String> {
-        if let Self::KeepScene { room_id, .. } = self {
+        if let Self::KeepScene { room_id, .. } | Self::RoomModeDefault { room_id, .. } = self {
             return vec![room_id.clone()];
         }
         if let Some(id) = self.node() {
@@ -562,6 +725,39 @@ impl Edit {
                     before,
                     Some(token.into()),
                     check,
+                )?
+            }
+            Self::RoomModeDefault {
+                room_id,
+                mode,
+                state: target,
+            } => {
+                let current = {
+                    let app = state.lock().map_err(|_| anyhow::anyhow!("lock"))?;
+                    check(&app)?;
+                    app.mode_configs().into_iter().find(|cfg| cfg.mode == *mode)
+                };
+                let mut updated = current
+                    .clone()
+                    .unwrap_or_else(|| ModeConfig::default_for_mode(*mode));
+                set_room_mode_default(&mut updated, room_id, *target);
+                commands::do_settings_set_internal_reviewed(
+                    state,
+                    None,
+                    None,
+                    Some(vec![updated]),
+                    None,
+                    None,
+                    false,
+                    None,
+                    None,
+                    &|app| {
+                        check(app)?;
+                        if app.mode_configs().into_iter().find(|cfg| cfg.mode == *mode) != current {
+                            anyhow::bail!("automation precondition failed");
+                        }
+                        Ok(())
+                    },
                 )?
             }
             Self::Modes(modes) => commands::do_settings_set_internal_reviewed(
@@ -710,6 +906,7 @@ pub(super) fn call(state: &SharedState, id: &str, args: Value) -> Result<Value> 
     {
         let edit = Edit::parse(&app, kind, &args)?;
         let before = edit.evidence(&app)?;
+        let after = edit.projected_after(&app, &before)?;
         let affected = edit.affected_rooms(&app);
         let token = uuid::Uuid::new_v4().to_string();
         let operation = format!("apply_{kind}_edit");
@@ -721,8 +918,16 @@ pub(super) fn call(state: &SharedState, id: &str, args: Value) -> Result<Value> 
             before: before.clone(),
             edit,
         };
-        let preview = json!({"plan_id":token,"operation":operation,"server_instance_id":app.server_instance_id,
-            "before":before,"proposal":plan.edit,"affected_rooms":affected,"requires_confirmation":true});
+        let mut preview = json!({"plan_id":token,"operation":operation,"server_instance_id":app.server_instance_id,
+            "before":before,"after":after,"proposal":plan.edit,"affected_rooms":affected,"requires_confirmation":true});
+        if let Some(comparison) =
+            super::lighting::automation_day_comparison(&app, &plan.edit, &affected, &after)
+        {
+            preview["day_comparison"] = comparison;
+        }
+        if let Edit::RoomModeDefault { room_id, .. } = &plan.edit {
+            preview["room_id"] = json!(room_id);
+        }
         app.assistant_automation_plans
             .retain(|p| p.valid_until > Instant::now());
         if app.assistant_automation_plans.len() >= 32 {

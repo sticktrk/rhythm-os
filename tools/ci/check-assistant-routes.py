@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check the assistant coverage ledger against the actual Rust HTTP routers."""
 import csv
+import json
 import re
 import sys
 import tempfile
@@ -74,6 +75,15 @@ def check_new_routes():
 
 def main():
     check_new_routes()
+    crate = ROOT / "os/rust/core/rhythm-os"
+    for topic in json.loads((crate / "src/assistant/guidance.json").read_text()):
+        if not topic["scenario_tests"]:
+            sys.exit(f"Missing scenario evidence for {topic['id']}")
+        for reference in topic["scenario_tests"]:
+            module, test = reference.split("::")
+            source = (crate / f"tests/scenarios/{module}.rs").read_text()
+            if not re.search(r"#\[(?:tokio::)?test(?:\([^]]*\))?\]\s*(?:async\s+)?fn\s+" + re.escape(test) + r"\(", source):
+                sys.exit(f"Missing scenario for {topic['id']}: {reference}")
     actual = routes()
     with LEDGER.open() as f:
         rows = list(csv.DictReader(f, delimiter="\t"))

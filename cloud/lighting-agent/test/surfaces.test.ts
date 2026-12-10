@@ -55,7 +55,13 @@ test("a room tuning surface becomes a phone-proposed plan without a second infer
                 input: { content: string }[];
               };
               prompts.push(body.input[0].content);
-              const decision = { text: "Choose a level.", steps: [], surface };
+              const inspect = body.input.at(-1)?.content === "Explain the selected room.";
+              const hasResult = body.input.some(message => typeof message.content === "string" && message.content.includes("Warm studio fixture"));
+              const decision = inspect
+                ? hasResult
+                  ? {text:"The Warm studio fixture uses the active profile.", steps:[]}
+                  : {text:"",steps:[],reads:[{target:room,operation:"explain_room_output"}]}
+                : { text: "Choose a level.", steps: [], surface };
               return Response.json({
                 status: "completed",
                 output: [
@@ -93,6 +99,8 @@ test("a room tuning surface becomes a phone-proposed plan without a second infer
   try {
     const opened = (await (await post("open", {})).json()) as any;
     assert.equal(opened.surfaces, true);
+    assert.equal(opened.document_plans, true);
+    assert.equal(opened.full_configuration, true);
     session = opened.session;
     const turn = (surfaces?: boolean) => ({
       turn: crypto.randomUUID(),
@@ -174,6 +182,41 @@ test("a room tuning surface becomes a phone-proposed plan without a second infer
     assert.equal(res.status, 200, await res.clone().text());
     assert.equal(((await res.json()) as any).plan.steps[0].status, "verified");
     assert.equal(reservations, 2);
+
+    const catalog=await mf.dispatchFetch("https://worker.test/a2ui/catalog/v1.json");
+    assert.equal(catalog.status,200);
+    assert.ok(((await catalog.json()) as any).$defs.DayComparison);
+    const contract={operations:[{id:"plan_evening_fixture",description:"Review evening preferences.",
+      guidance_topics:[],input_schema:{type:"object",additionalProperties:false,required:["change"],
+        properties:{change:{type:"object",additionalProperties:false,properties:{minimum:{type:"number",minimum:1,maximum:100}}}}}}],
+      guidance_topics:[]};
+    const docStep={operation:"plan_evening_fixture",target:room,arguments:{change:{minimum:33}}};
+    const docProposal={id:crypto.randomUUID(),step:docStep,contract};
+    assert.equal((await post("propose",{...docProposal,step:{...docStep,arguments:{change:{minimum:200}}}})).status,400);
+    assert.equal((await post("propose",{...docProposal,step:{...docStep,operation:"plan_unavailable"}})).status,400);
+    res=await post("propose",docProposal);
+    assert.equal(res.status,200,await res.clone().text());
+    const documentPlan=(await res.json()) as any;
+    assert.deepEqual(documentPlan.plan.steps,[{...docStep,status:"review"}]);
+    assert.equal(JSON.stringify(documentPlan).includes("input_schema"),false);
+    assert.equal(reservations,2);
+
+    res = await post("cancel", {plan:documentPlan.plan.id}, 1);
+    assert.equal(res.status,200);
+    const inspect = {
+      turn: crypto.randomUUID(),
+      messages:[{role:"user",text:"Explain the selected room."}],
+      targets:[{ref:room,name:"Studio",included:true,tools:[],configuration:{
+        documents:{room:{room_id:room,description:"Warm studio fixture",light_breaker_enabled:true}}
+      }}],
+    };
+    res = await post("turn", inspect);
+    assert.equal(res.status, 200, await res.clone().text());
+    assert.match((await res.json() as any).text, /Warm studio fixture/);
+    assert.equal(reservations,4);
+    const status = await post("status", {}, 1);
+    assert.equal(status.status,200);
+    assert.doesNotMatch(await status.text(), /Studio|Warm studio fixture|light_breaker_enabled|Explain the selected room/);
   } finally {
     await mf.dispose();
     rmSync(directory, { recursive: true, force: true });

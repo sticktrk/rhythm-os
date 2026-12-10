@@ -4,6 +4,8 @@ import 'package:package_info_plus/package_info_plus.dart';
 import '../backend/backend.dart';
 import '../config/app_orientation_policy.dart';
 
+enum AssistantEntry { gearMenu, rhythmPro, room }
+
 enum LightingChatOutcome { reply, proposal, hubUnavailable, modelUnavailable }
 
 /// Singleton service for analytics tracking.
@@ -92,6 +94,11 @@ class AnalyticsService {
       debugPrint('Analytics error: $e');
     }
   }
+
+  Future<void> logAssistantOpened(AssistantEntry source) =>
+      logEvent('assistant_opened', {'source': switch(source) {
+        AssistantEntry.gearMenu => 'gear_menu', AssistantEntry.rhythmPro => 'rhythm_pro', AssistantEntry.room => 'room',
+      }});
 
   Future<void> logLightingChatTurn(LightingChatOutcome outcome) =>
       logEvent('lighting_chat_turn', {'outcome': outcome.name});

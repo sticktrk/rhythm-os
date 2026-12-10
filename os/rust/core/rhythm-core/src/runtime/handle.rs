@@ -186,9 +186,21 @@ pub trait RuntimeHandle: Send + Sync {
     /// one engine write lock. A stale or unsupported edit leaves the engine intact.
     fn apply_reviewed_light_edit(
         &self,
+        nodes: &[NodeSnapshot],
+        base: &LightProfileConfig,
+        edit: &ReviewedLightEdit,
+    ) -> Result<bool> {
+        self.apply_reviewed_light_edit_with_room_save(nodes, base, edit, &|_| Ok(()))
+    }
+
+    /// Publish after the caller durably saves the complete projected edit,
+    /// with the expected configuration still protected by the engine lock.
+    fn apply_reviewed_light_edit_with_room_save(
+        &self,
         _nodes: &[NodeSnapshot],
         _base: &LightProfileConfig,
         _edit: &ReviewedLightEdit,
+        _save: &dyn Fn(&crate::room::RoomManager) -> Result<()>,
     ) -> Result<bool> {
         anyhow::bail!("Runtime does not support reviewed lighting edits")
     }
@@ -384,10 +396,15 @@ pub struct NodeSnapshot {
 pub enum ReviewedLightEdit {
     RoomOverride {
         room_id: String,
-        change: crate::LightProfileNodeOverride,
+        value: Option<crate::LightProfileNodeOverride>,
+    },
+    RoomOffset {
+        room_id: String,
+        minutes: f32,
     },
     Absorb {
         config: LightProfileConfig,
+        offsets: std::collections::BTreeMap<String, f32>,
     },
 }
 
@@ -395,7 +412,7 @@ impl ReviewedLightEdit {
     pub fn includes(&self, snapshot: &NodeSnapshot) -> bool {
         snapshot.kind.is_light_addressable()
             && match self {
-                Self::RoomOverride { room_id, .. } => {
+                Self::RoomOverride { room_id, .. } | Self::RoomOffset { room_id, .. } => {
                     snapshot.id == *room_id || snapshot.parent_id.as_ref() == Some(room_id)
                 }
                 Self::Absorb { .. } => true,
@@ -955,11 +972,12 @@ where
         self.restore_room_state(node_id, RestoredRoomState::from(&state));
     }
 
-    fn apply_reviewed_light_edit(
+    fn apply_reviewed_light_edit_with_room_save(
         &self,
         expected: &[NodeSnapshot],
         base: &LightProfileConfig,
         edit: &ReviewedLightEdit,
+        save: &dyn Fn(&crate::room::RoomManager) -> Result<()>,
     ) -> Result<bool> {
         let mut engine = self
             .engine()
@@ -976,30 +994,52 @@ where
             return Ok(false);
         }
         match edit {
-            ReviewedLightEdit::RoomOverride { room_id, change } => {
-                let room = engine
-                    .rooms_mut()
+            ReviewedLightEdit::RoomOverride { room_id, .. }
+            | ReviewedLightEdit::RoomOffset { room_id, .. } => {
+                let mut projected = engine.rooms().clone();
+                let room = projected
                     .get_mut(room_id)
                     .ok_or_else(|| anyhow::anyhow!("Reviewed room unavailable"))?;
-                room.profile_settings
-                    .profile_overrides
-                    .entry(base.id.clone())
-                    .or_default()
-                    .merge_from(change);
+                match edit {
+                    ReviewedLightEdit::RoomOverride {
+                        value: Some(value), ..
+                    } => {
+                        room.profile_settings
+                            .profile_overrides
+                            .insert(base.id.clone(), value.clone());
+                    }
+                    ReviewedLightEdit::RoomOverride { value: None, .. } => {
+                        room.profile_settings.profile_overrides.remove(&base.id);
+                    }
+                    ReviewedLightEdit::RoomOffset { minutes, .. } => room.set_time_offset(*minutes),
+                    ReviewedLightEdit::Absorb { .. } => unreachable!(),
+                }
+                save(&projected)?;
+                *engine.rooms_mut() = projected;
                 engine.invalidate_periodic_cache_for_room(room_id);
             }
-            ReviewedLightEdit::Absorb { config } => {
-                if config.id != base.id || !engine.set_light_profile_config(config.clone()) {
+            ReviewedLightEdit::Absorb { config, offsets } => {
+                if config.id != base.id {
                     return Ok(false);
                 }
-                for node in live {
-                    if node.parent_id.is_none() {
-                        engine
-                            .rooms_mut()
-                            .get_mut(&node.id)
-                            .unwrap()
-                            .set_time_offset(0.0);
+                let mut projected = engine.rooms().clone();
+                for (id, minutes) in offsets {
+                    let Some(node) = projected
+                        .get_mut(id)
+                        .filter(|n| n.kind.is_light_addressable() && n.parent_id.is_none())
+                    else {
+                        return Ok(false);
+                    };
+                    node.set_time_offset(*minutes);
+                    if node.time_offset_minutes != *minutes {
+                        return Ok(false);
                     }
+                }
+                save(&projected)?;
+                // The matching existing profile was verified under this lock.
+                engine.set_light_profile_config(config.clone());
+                *engine.rooms_mut() = projected;
+                for node in live {
                     engine.invalidate_periodic_cache_for_room(&node.id);
                 }
             }

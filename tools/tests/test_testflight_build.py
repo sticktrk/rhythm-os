@@ -37,6 +37,9 @@ class TestFlightBuildTests(unittest.TestCase):
         (self.app/'ios/Runner.xcworkspace').mkdir(parents=True)
         (self.app/'pubspec.yaml').write_text('version: 1.2.3+4\n')
         source = Path(__file__).resolve().parents[2]
+        checks = self.repo/'tools/ci'
+        checks.mkdir(parents=True)
+        shutil.copy2(source/'tools/ci/lighting_release_evaluations.py', checks)
         scripts = self.repo/'tools/app/scripts'
         scripts.mkdir(parents=True)
         for name in ['build-mobile.sh', 'export-testflight-ipa.sh', 'write-app-build-receipt.sh']:

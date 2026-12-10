@@ -1581,6 +1581,53 @@ fn trigger_hour_for_local_date(
     )
 }
 
+/// Resolve an assistant preview's scheduled boundaries using the scheduler's
+/// own wall-clock, solar-offset and timezone policy. Only future occurrences
+/// inside the sampled interval can affect the room's current mode.
+pub(crate) fn preview_schedule_boundaries(
+    app: &AppState,
+    transitions: &[rhythm_core::ModeTransitionConfig],
+    start: chrono::NaiveDateTime,
+    end: chrono::NaiveDateTime,
+) -> Vec<(
+    chrono::NaiveDateTime,
+    rhythm_core::RhythmMode,
+    rhythm_core::RhythmMode,
+)> {
+    let solar = SolarTriggerContext {
+        solar_noon: app.solar_noon_hour(),
+        latitude: app.latitude,
+        longitude: app.longitude,
+        timezone_name: app.timezone_name.as_deref(),
+    };
+    let mut boundaries = Vec::new();
+    for date in [start.date(), end.date()] {
+        for rule in transitions
+            .iter()
+            .filter(|t| t.trigger_enabled && !t.trigger.is_manual())
+        {
+            if let Some(event) =
+                resolved_trigger_occurrence_for_local_date(rule.trigger, rule.to_mode, solar, date)
+            {
+                if event.local > start
+                    && event.local <= end
+                    && (event.utc.is_some()
+                        || utc_datetime_from_local(
+                            event.local,
+                            app.utc_offset_hours,
+                            solar.timezone_name,
+                        )
+                        .is_some())
+                {
+                    boundaries.push((event.local, rule.from_mode, rule.to_mode));
+                }
+            }
+        }
+    }
+    boundaries.sort_by_key(|entry| entry.0);
+    boundaries
+}
+
 fn resolved_trigger_occurrence_for_local_date(
     trigger: rhythm_core::ModeTransitionTrigger,
     target_mode: rhythm_core::RhythmMode,
@@ -2526,9 +2573,18 @@ pub(crate) fn resolved_light_schedule_mode_for_target(
     current_utc: chrono::NaiveDateTime,
 ) -> anyhow::Result<NamedScheduleModeResolution> {
     let s = state.lock().map_err(|_| anyhow::anyhow!("lock"))?;
+    resolved_light_schedule_mode_for_target_locked(&s, node_id, schedule_id, current_utc)
+}
+
+pub(crate) fn resolved_light_schedule_mode_for_target_locked(
+    state: &AppState,
+    node_id: &str,
+    schedule_id: &str,
+    current_utc: chrono::NaiveDateTime,
+) -> anyhow::Result<NamedScheduleModeResolution> {
     Ok(
         match most_recent_light_schedule_transition_for_target(
-            &s,
+            state,
             node_id,
             schedule_id,
             current_utc,

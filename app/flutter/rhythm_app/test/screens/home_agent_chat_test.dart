@@ -5,6 +5,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as image;
 import 'package:image_picker/image_picker.dart';
 import 'package:rhythm_app/screens/hubs/home_agent_chat.dart';
+import 'package:rhythm_app/genui/room_tuning.dart'
+    show loadAssistantControlCatalog, daySamples;
 import 'package:rhythm_app/screens/hubs/lighting_chat_screen.dart';
 import 'package:rhythm_app/services/customer_assistant_service.dart';
 import 'package:rhythm_app/services/home_agent_catalog.dart';
@@ -26,7 +28,7 @@ class TestAgent extends HomeAgentClient {
   CustomerAction Function(CustomerAction)? proposalForTurn;
   String answer =
       'The two lamps have different shades. A photo of both could help.';
-  Object? a2ui;
+  Object? a2ui, outcome;
   final fixedRefs = <String, String>{};
   @override
   String reference(String kind, String id) =>
@@ -54,6 +56,7 @@ class TestAgent extends HomeAgentClient {
         'plan': plan,
         'history': history,
         'proposed': plan != null,
+        if (outcome != null) 'outcome': outcome,
         if (a2ui != null) 'a2ui': a2ui
       };
     }
@@ -86,6 +89,8 @@ class TestAgent extends HomeAgentClient {
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  setUpAll(loadAssistantControlCatalog);
   const rooms = [
     RhythmTopologyNode(id: 'a', name: 'Kitchen', kind: RhythmNodeKind.room),
     RhythmTopologyNode(id: 'b', name: 'Dining', kind: RhythmNodeKind.room),
@@ -124,7 +129,6 @@ void main() {
             client: client,
             hub: hub,
             current: () => true,
-            guided: () {},
             initialRoomId: initialRoomId,
             pickPhoto: picker ?? ((_) async => pixels))));
     await t.pumpAndSettle();
@@ -159,7 +163,6 @@ void main() {
       current: () => true,
       changes: changes,
       local: true,
-      guided: () {},
     )));
     await t.pumpAndSettle();
     expect(find.byTooltip('Add a photo'), findsOneWidget);
@@ -1041,7 +1044,8 @@ void main() {
         'server_acknowledged': true,
         'canonical_readback_verified': true
       };
-      hub = LightingChatHub(rooms, {'adjust_room_brightness'}, (op, args) async {
+      hub =
+          LightingChatHub(rooms, {'adjust_room_brightness'}, (op, args) async {
         calls.add((op, args));
         return switch (op) {
           'explain_room_output' => explain,
@@ -1070,13 +1074,12 @@ void main() {
           'read_plan_outcome' => applied,
           _ => {}
         };
-      }, () {},
-          catalog: {
-            'explain_room_output',
-            'adjust_room_brightness',
-            'plan_room_tuning',
-            'apply_room_tuning'
-          });
+      }, () {}, catalog: {
+        'explain_room_output',
+        'adjust_room_brightness',
+        'plan_room_tuning',
+        'apply_room_tuning'
+      });
     });
     Finder slider() => find.byType(Slider);
     // ListView children are laid out lazily, so ensureVisible stops at the
@@ -1156,8 +1159,7 @@ void main() {
       await t.pumpAndSettle();
       expect(calls.singleWhere((c) => c.$1 == 'apply_room_tuning').$2,
           {'plan_id': 'hub-plan', 'confirmed': true});
-      expect(
-          client.calls.singleWhere((c) => c.$1 == 'receipt').$2['outcome'],
+      expect(client.calls.singleWhere((c) => c.$1 == 'receipt').$2['outcome'],
           'verified');
     });
 
@@ -1253,6 +1255,225 @@ void main() {
     });
   });
 
+  testWidgets(
+      'a document proposal binds this room and displays the simulated day before one confirmed apply',
+      (t) async {
+    const op = 'plan_room_profile_override',
+        apply = 'apply_room_profile_override';
+    final contract = RhythmAssistantContract.fromJson({
+      'operations': [
+        {
+          'id': op,
+          'tier': 'read',
+          'description': 'Review one room profile.',
+          'guidance_topics': ['day-curve'],
+          'input_schema': {
+            'type': 'object',
+            'required': ['room_id', 'profile_id', 'profile_override'],
+            'properties': {
+              'room_id': {'type': 'string'},
+              'profile_id': {'type': 'string'},
+              'profile_override': {'type': 'object'}
+            }
+          }
+        },
+        {'id': apply, 'tier': 'persistent_change'},
+      ],
+      'guidance_topics': [
+        {
+          'id': 'day-curve',
+          'title': 'Day curve',
+          'text': 'Compare the same local hours.'
+        }
+      ],
+    });
+    final comparison = {
+      'samples': [
+        for (final hour in [0, 18, 23])
+          {
+            'hour': hour,
+            'before': {'brightness': 20, 'kelvin': 2700},
+            'after': {'brightness': 45, 'kelvin': 2700}
+          }
+      ]
+    };
+    client.supportsDocumentPlans = true;
+    hub = LightingChatHub([rooms.first], {}, (id, args) async {
+      calls.add((id, args));
+      return switch (id) {
+        'explain_room_output' => {
+            'room_id': 'a',
+            'profile_id': 'private-profile',
+            'minimum_brightness': 20
+          },
+        op => {
+            'room_id': 'a',
+            'server_instance_id': 'fixture',
+            'plan_id': 'this-review',
+            'operation': apply,
+            'apply_arguments': {'plan_id': 'this-review'},
+            'day_comparison': comparison
+          },
+        apply => {
+            'plan_id': 'this-review',
+            'server_instance_id': 'fixture',
+            'operation': apply,
+            'status': 'applied',
+            'after': {'min_brightness': 45}
+          },
+        _ => throw StateError(id)
+      };
+    }, () {}, contract: contract, catalog: {op, apply});
+    client.proposalForTurn = (turn) => {
+          'id': 'p',
+          'expires': DateTime.now()
+              .add(const Duration(minutes: 5))
+              .millisecondsSinceEpoch,
+          'steps': [
+            {
+              'target': turn['targets'][0]['ref'],
+              'operation': op,
+              'arguments': {
+                'profile_override': {'min_brightness': 45}
+              },
+              'status': 'review'
+            }
+          ],
+        };
+    await open(t);
+    await send(t, 'Keep Kitchen brighter after dusk');
+    final turn = client.calls.singleWhere((c) => c.$1 == 'turn').$2;
+    expect(turn['contract']['operations'][0]['input_schema']['properties'].keys,
+        ['profile_override']);
+    expect(turn['contract']['guidance_topics'][0]['id'], 'day-curve');
+    expect(turn['targets'][0].containsKey('configuration'), false);
+    expect(turn.toString(), isNot(contains('private-profile')));
+    expect(calls.where((c) => c.$1 == op).single.$2, {
+      'room_id': 'a',
+      'profile_id': 'private-profile',
+      'profile_override': {'min_brightness': 45}
+    });
+    expect(calls.any((c) => c.$1 == apply), false);
+    expect(find.text('Simulated day'), findsOneWidget);
+    final button = find.text('Apply reviewed steps');
+    await t.ensureVisible(button);
+    await t.tap(button);
+    await t.pumpAndSettle();
+    expect(calls.where((c) => c.$1 == apply).single.$2,
+        {'plan_id': 'this-review', 'confirmed': true});
+  });
+
+  testWidgets(
+      'a resident can stop sharing saved settings and prior replies in this chat',
+      (t) async {
+    client.supportsFullConfiguration = true;
+    client.answer = 'Your lamp currently uses the Late Movie setting.';
+    hub = LightingChatHub([rooms.first], {'adjust_room_warmth'},
+        (op, args) async {
+      if (op == 'explain_room_output') {
+        return {
+          'room_id': rooms.first.id,
+          'state': 'active',
+          'profile_id': 'private-profile-id'
+        };
+      }
+      throw StateError('Optional setting is unavailable on this hub');
+    }, () {}, catalog: {
+      'adjust_room_warmth',
+      'read_profile_curve',
+      'read_lighting_state'
+    });
+    await open(t);
+    await send(t, 'Explain Kitchen.');
+    final shared = client.calls.lastWhere((c) => c.$1 == 'turn').$2;
+    expect(shared['targets'][0]['name'], 'Kitchen');
+    expect(shared['targets'][0]['configuration']['documents']['room']['state'],
+        'active');
+    expect(shared.toString(), isNot(contains('private-profile-id')));
+    await t.tap(find.byTooltip('More options'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Stop sharing lighting settings'));
+    await t.pumpAndSettle();
+    await send(t, 'Explain Kitchen again.');
+    final limited = client.calls.lastWhere((c) => c.$1 == 'turn').$2;
+    expect(limited['targets'][0], isNot(contains('name')));
+    expect(limited['targets'][0], isNot(contains('configuration')));
+    expect(limited.toString(), isNot(contains('Late Movie')));
+    expect(limited.toString(), isNot(contains('Kitchen')));
+  });
+
+  testWidgets(
+      'room explanation card renders hub reasons locally and an unoffered outcome is ignored',
+      (t) async {
+    client.supportsOutcomeControls = true;
+    final ref = client.reference('r', 'a');
+    client.outcome = {'component': 'explain_room', 'target': ref};
+    hub = LightingChatHub(
+        [rooms.first],
+        {'adjust_room_warmth'},
+        (id, args) async => {
+              'room_id': 'a',
+              'state': 'active',
+              'light_readback': [
+                {
+                  'light_id': 'desk',
+                  'control_scope': 'ha_selected',
+                  'adaptation_enabled': false
+                },
+                {
+                  'light_id': 'floor',
+                  'control_scope': 'ha_selected',
+                  'adaptation_enabled': true
+                },
+              ],
+              'explanation': {
+                'output_rule': 'active_profile',
+                'automation_suppressed_by': ['room_disabled']
+              },
+            },
+        () {},
+        nodes: const [
+          RhythmTopologyNode(
+              id: 'desk', name: 'Desk lamp', kind: RhythmNodeKind.lightDevice),
+          RhythmTopologyNode(
+              id: 'floor',
+              name: 'Floor lamp',
+              kind: RhythmNodeKind.lightDevice),
+        ]);
+    await open(t);
+    await send(t, 'Why are the kitchen lights off?');
+    expect(client.calls.lastWhere((c) => c.$1 == 'turn').$2['outcomes'], true);
+    expect(find.text('Automation is paused by room disabled.'), findsOneWidget);
+    expect(find.text('Desk lamp · Adaptation paused'), findsOneWidget);
+    expect(find.text('Floor lamp · Adapting'), findsOneWidget);
+    expect(client.calls.lastWhere((c) => c.$1 == 'turn').$2.toString(),
+        isNot(contains('Desk lamp')));
+    client.outcome = {
+      'component': 'try_now',
+      'target': client.reference('r', 'missing')
+    };
+    await send(t, 'Show another room');
+    expect(find.text('One hour earlier'), findsNothing);
+  });
+
+  test('invalid hour order cannot create a misleading comparison', () async {
+    final point = {'brightness': 40, 'kelvin': 2700};
+    await expectLater(
+        daySamples({
+          'samples': [
+            for (final hour in [12, 6])
+              {'hour': hour, 'before': point, 'after': point}
+          ]
+        }),
+        throwsFormatException);
+    await expectLater(
+        daySamples({
+          'samples': [
+            {'hour': 0, 'before': point, 'after': point}
+          ]
+        }),
+        throwsFormatException);
+  });
   test(
       'the normalized JPEG contains pixels without source comments or GPS metadata',
       () {

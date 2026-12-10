@@ -1,11 +1,26 @@
 import { z } from "zod";
+import { Validator, type Schema } from "@cfworker/json-schema";
+import controlCatalog from "./control-catalog.json" with { type: "json" };
+export { controlCatalog };
+const catalogValidator = new Validator(
+  controlCatalog as unknown as Schema,
+  "2020-12",
+);
+const tuningProperties = controlCatalog.$defs.RoomTuning.properties;
+
+export const outcomeSettings =
+  controlCatalog.$defs.Outcome.properties.component.enum;
+export const outcomeSchema = z.strictObject({
+  component: z.enum(outcomeSettings),
+  target: z.string().regex(/^r_[0-9a-f]{24}$/),
+});
+export type OutcomeControl = z.infer<typeof outcomeSchema>;
+export const outcomeSystem =
+  "The phone also offers outcome controls: explain_room for a local diagnosis, choose_room for a choice, day_comparison or color_timeline for viewing predictions, try_now to offer a temporary trial, and keep_or_revert to review an existing trial. Return outcome with component and the room reference, empty steps and no other control. Controls carry no settings or approval. When the resident asks for a lasting change propose a reviewed plan; its review already includes the comparison.";
 
 // Room tuning values are household settings. The model only suggests a value;
 // the phone seeds names, readings and bounds locally into the surface.
-export const tuningSettings = [
-  "minimum_brightness",
-  "evening_brightness_width",
-] as const;
+export const tuningSettings = tuningProperties.setting.enum;
 const tuningValue = (
   setting: (typeof tuningSettings)[number],
   value: number,
@@ -42,34 +57,37 @@ export const surfaceSystem = [
   "Keep using steps for immediate changes such as brighter or warmer now. Never combine a surface with steps.",
 ].join(" ");
 
-const catalogId = "https://rhythm.lighting/a2ui/catalog/v1.json";
-const household = (key: string) => ({ "@path": "/household/" + key });
-
 // Fixed A2UI v1.0 messages. The Worker never sends a data model.
 export function expandSurface(surface: Surface, turn: string) {
   const surfaceId = "tuning-" + turn;
-  return [
-    { version: "1.0", createSurface: { surfaceId, catalogId } },
+  const messages = [
+    {
+      version: "1.0",
+      createSurface: { surfaceId, catalogId: controlCatalog.$id },
+    },
     {
       version: "1.0",
       updateComponents: {
         surfaceId,
         components: [
           {
-            id: "root",
-            component: "RoomTuning",
+            id: tuningProperties.id.const,
+            component: tuningProperties.component.const,
             target: surface.target,
             setting: surface.setting,
             ...(surface.value === null ? {} : { suggested: surface.value }),
-            roomName: household("room_name"),
-            value: household("value"),
-            current: household("current"),
-            minimum: household("minimum"),
-            maximum: household("maximum"),
-            onReview: { event: { name: "review_room_tuning" } },
+            roomName: tuningProperties.roomName.const,
+            value: tuningProperties.value.const,
+            current: tuningProperties.current.const,
+            minimum: tuningProperties.minimum.const,
+            maximum: tuningProperties.maximum.const,
+            onReview: tuningProperties.onReview.const,
           },
         ],
       },
     },
   ];
+  if (!catalogValidator.validate(messages).valid)
+    throw new Error("invalid_surface");
+  return messages;
 }

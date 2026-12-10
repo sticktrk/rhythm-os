@@ -148,6 +148,39 @@ async fn scoped_tools_resources_and_revocation() {
     let contract: Value =
         serde_json::from_str(resources["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
     assert!(contract["operations"].as_array().unwrap().len() >= tools.len());
+    let topic = &contract["guidance_topics"][0];
+    let (_, resources) = request(
+        &r,
+        Method::POST,
+        MCP_PATH,
+        token,
+        rpc("resources/list", json!({})),
+    )
+    .await;
+    assert!(resources["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["uri"] == topic["uri"]));
+    let (_, resource) = request(
+        &r,
+        Method::POST,
+        MCP_PATH,
+        token,
+        rpc("resources/read", json!({"uri":topic["uri"]})),
+    )
+    .await;
+    let read: Value =
+        serde_json::from_str(resource["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(read, *topic);
+    let explain = tools
+        .iter()
+        .find(|tool| tool["name"] == "explain_room_output")
+        .unwrap();
+    assert!(explain["_meta"]["rhythm/guidance"]
+        .as_array()
+        .unwrap()
+        .contains(&topic["uri"]));
     let (_, out) = request(
         &r,
         Method::POST,
@@ -709,6 +742,8 @@ async fn legacy_and_operation_move_routes_share_credential_bound_reviews() {
         json!({"device_id":light,"to_room_id":kitchen,"correlation_id":"return"}),
     )
     .await;
+    assert_eq!(return_plan["before"]["parent_id"], hall);
+    assert_eq!(return_plan["after"]["parent_id"], kitchen);
     let (status, receipt) = request(
         &r,
         Method::POST,

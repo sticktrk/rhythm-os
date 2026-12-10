@@ -13,11 +13,9 @@ import '../../providers/home_provider.dart';
 import '../../services/auth_service.dart';
 import '../../widgets/settings_row.dart';
 import '../power_usage_screen.dart';
-import '../hubs/customer_assistant_screen.dart';
 import '../../services/apple_health_service.dart';
 import 'apple_health_screen.dart';
 import 'sections/account_section.dart';
-// import 'sections/sleep_section.dart'; // TODO: Re-enable when sleep schedule is implemented
 import 'sections/rhythm_server_section.dart';
 import 'sections/rhythm_app_section.dart';
 
@@ -97,15 +95,7 @@ class SettingsScreen extends StatelessWidget {
                 MaterialPageRoute(builder: (_) => const RhythmProScreen()),
               ),
             ),
-          ])
-        else if (caps.hasAccounts)
-          SettingsGroup(children: [
-            SettingsRow(icon: Icons.chat_bubble_outline,
-              iconColor: CelestialColors.accentBlue, label: 'Rhythm assistant',
-              onTap: () => CustomerAssistantScreen.show(context)),
           ]),
-        // SleepSection(), // TODO: Re-enable when sleep schedule is implemented
-
         // "Hardware" — the *physical devices* and their connections. The icon,
         // subtitle, and cool-tech accent make it unmistakable that these are
         // hardware settings, not light-appearance settings.

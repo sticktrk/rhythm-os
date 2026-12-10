@@ -1,0 +1,391 @@
+{
+  "$id": "https://rhythm.lighting/a2ui/catalog/v1.json",
+  "x-lighting-document-fields": [
+    "action",
+    "action_id",
+    "active",
+    "active_mode",
+    "active_profile_id",
+    "active_trial",
+    "adaptation_enabled",
+    "automation_suppressed_by",
+    "availability",
+    "b",
+    "breakpoints",
+    "brightness",
+    "brightness_offset",
+    "button_action",
+    "canonical_brightness",
+    "canonical_kelvin",
+    "canonical_power",
+    "color",
+    "color_temp",
+    "color_temperature",
+    "control_scope",
+    "curve",
+    "curve_modifier",
+    "default_output",
+    "description",
+    "direct_color",
+    "disabled",
+    "duration_ms",
+    "enabled",
+    "entries",
+    "event",
+    "expires_at_epoch_ms",
+    "explanation",
+    "fade",
+    "fade_ms",
+    "first_mode",
+    "from_mode",
+    "g",
+    "has_brightness_offset",
+    "has_evening_brightness_ramp",
+    "has_time_offset",
+    "hour",
+    "id",
+    "idle_profile_id",
+    "individual_profile_overrides",
+    "kelvin",
+    "keyframes",
+    "kind",
+    "label",
+    "legacy_schedule",
+    "light",
+    "light_breaker_enabled",
+    "light_capabilities",
+    "light_id",
+    "light_schedule",
+    "light_schedule_overrides",
+    "lights_on",
+    "max",
+    "max_brightness",
+    "max_color_temp",
+    "max_dim_steps",
+    "max_kelvin",
+    "maximum_brightness",
+    "min",
+    "min_brightness",
+    "min_color_temp",
+    "min_kelvin",
+    "minimum_brightness",
+    "mode",
+    "mode_defaults",
+    "modes",
+    "mood_active",
+    "mood_enabled",
+    "mood_profile_id",
+    "mood_scene_device_mode",
+    "mood_scene_device_slots",
+    "mood_scene_id",
+    "mood_scene_palette_offset",
+    "mood_scene_palette_seed",
+    "mood_scene_palette_span",
+    "motion_activation_enabled",
+    "motion_active",
+    "motion_owned",
+    "motion_owns_countdown",
+    "motion_timeout_secs",
+    "name",
+    "node_id",
+    "observed",
+    "offset_minutes",
+    "on",
+    "output",
+    "output_rule",
+    "palette",
+    "palette_mode",
+    "palette_seed",
+    "parent_id",
+    "pending_dispatch",
+    "power",
+    "preset",
+    "press",
+    "profile_id",
+    "profile_overrides",
+    "r",
+    "remaining_secs",
+    "resolved_mode",
+    "rgb",
+    "rhythm_enabled",
+    "rhythm_interval_secs",
+    "room_defaults",
+    "room_id",
+    "room_schedule",
+    "scene_id",
+    "schedule",
+    "schedule_id",
+    "scheduled_default_state",
+    "second_mode",
+    "shape_p",
+    "sleep_time",
+    "slot",
+    "source",
+    "source_node_id",
+    "standby_active",
+    "standby_enabled",
+    "state",
+    "supported_kelvin",
+    "target",
+    "time",
+    "time_offset",
+    "time_offset_minutes",
+    "timeout_secs",
+    "to_mode",
+    "transition",
+    "transition_ms",
+    "transitions",
+    "trigger",
+    "trigger_enabled",
+    "type",
+    "value",
+    "verification",
+    "wake_profile_id",
+    "wake_time",
+    "warmth_capability",
+    "warning_active",
+    "warning_profile_id",
+    "width_left_bri",
+    "width_left_cct",
+    "width_right_bri",
+    "width_right_cct",
+    "x",
+    "xy",
+    "y"
+  ],
+  "$defs": {
+    "RoomTuning": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "const": "root"
+        },
+        "component": {
+          "const": "RoomTuning"
+        },
+        "target": {
+          "type": "string",
+          "pattern": "^r_[0-9a-f]{24}$"
+        },
+        "setting": {
+          "enum": [
+            "minimum_brightness",
+            "evening_brightness_width"
+          ]
+        },
+        "suggested": {
+          "type": "number",
+          "minimum": 0.2,
+          "maximum": 100
+        },
+        "roomName": {
+          "const": {
+            "@path": "/household/room_name"
+          }
+        },
+        "value": {
+          "const": {
+            "@path": "/household/value"
+          }
+        },
+        "current": {
+          "const": {
+            "@path": "/household/current"
+          }
+        },
+        "minimum": {
+          "const": {
+            "@path": "/household/minimum"
+          }
+        },
+        "maximum": {
+          "const": {
+            "@path": "/household/maximum"
+          }
+        },
+        "onReview": {
+          "const": {
+            "event": {
+              "name": "review_room_tuning"
+            }
+          }
+        }
+      },
+      "required": [
+        "id",
+        "component",
+        "target",
+        "setting",
+        "roomName",
+        "value",
+        "current",
+        "minimum",
+        "maximum",
+        "onReview"
+      ]
+    },
+    "DayComparison": {
+      "type": "object",
+      "required": [
+        "samples"
+      ],
+      "properties": {
+        "room_name": { "type": "string" },
+        "samples": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 288,
+          "items": {
+            "type": "object",
+            "required": [
+              "hour",
+              "before",
+              "after"
+            ],
+            "properties": {
+              "hour": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 24
+              },
+              "before": {
+                "type": "object",
+                "required": [
+                  "brightness",
+                  "kelvin"
+                ],
+                "properties": {
+                  "brightness": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 100
+                  },
+                  "kelvin": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 50000
+                  }
+                }
+              },
+              "after": {
+                "type": "object",
+                "required": [
+                  "brightness",
+                  "kelvin"
+                ],
+                "properties": {
+                  "brightness": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 100
+                  },
+                  "kelvin": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 50000
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Outcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "component",
+        "target"
+      ],
+      "properties": {
+        "component": {
+          "type": "string",
+          "enum": [
+            "explain_room",
+            "choose_room",
+            "day_comparison",
+            "color_timeline",
+            "try_now",
+            "keep_or_revert"
+          ]
+        },
+        "target": {
+          "type": "string",
+          "pattern": "^r_[0-9a-f]{24}$"
+        }
+      }
+    }
+  },
+  "type": "array",
+  "minItems": 2,
+  "maxItems": 2,
+  "prefixItems": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "const": "1.0"
+        },
+        "createSurface": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "surfaceId": {
+              "type": "string",
+              "pattern": "^tuning-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            },
+            "catalogId": {
+              "const": "https://rhythm.lighting/a2ui/catalog/v1.json"
+            }
+          },
+          "required": [
+            "surfaceId",
+            "catalogId"
+          ]
+        }
+      },
+      "required": [
+        "version",
+        "createSurface"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "const": "1.0"
+        },
+        "updateComponents": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "surfaceId": {
+              "type": "string",
+              "pattern": "^tuning-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            },
+            "components": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 1,
+              "items": {
+                "$ref": "#/$defs/RoomTuning"
+              }
+            }
+          },
+          "required": [
+            "surfaceId",
+            "components"
+          ]
+        }
+      },
+      "required": [
+        "version",
+        "updateComponents"
+      ]
+    }
+  ]
+}

@@ -3,8 +3,14 @@ import { Buffer } from "node:buffer";
 import jpeg from "jpeg-js";
 import { z } from "zod";
 import { ConversationIndex, LightingConversation } from "./conversation.ts";
-import { Failure, id, infer, turnSchema } from "./planner.ts";
-import { expandSurface, proposeSchema } from "./surface.ts";
+import {
+  documentProposalSchema,
+  Failure,
+  id,
+  infer,
+  turnSchema,
+} from "./planner.ts";
+import { controlCatalog, expandSurface, proposeSchema } from "./surface.ts";
 
 export { ConversationIndex, LightingConversation };
 export interface Env {
@@ -17,6 +23,7 @@ export interface Env {
   ACCEPT_NEW_TURNS: string;
   PILOT_PERCENT?: string;
   PILOT_RESIDENTS?: string;
+  ENGINE_BACKLOG?: AnalyticsEngineDataset;
 }
 const json = (value: unknown, status = 200) =>
   Response.json(value, {
@@ -26,6 +33,8 @@ const json = (value: unknown, status = 200) =>
       "x-content-type-options": "nosniff",
     },
   });
+const maxTurnBytes = 512 * 1024;
+const maxPhotoBytes = 1_600_000;
 async function bounded(req: Request, max: number) {
   if (Number(req.headers.get("content-length")) > max || !req.body)
     throw new Failure(413, "invalid_size");
@@ -100,6 +109,10 @@ export function normalizedPhoto(raw: Uint8Array): string {
 }
 async function route(req: Request, env: Env) {
   const path = new URL(req.url).pathname;
+  if (path === new URL(controlCatalog.$id).pathname && req.method === "GET")
+    return Response.json(controlCatalog, {
+      headers: { "cache-control": "public, max-age=300" },
+    });
   if (path === "/health" && req.method === "GET")
     return json({ service: "lighting-agent", protocol: 2 });
   const op = path.match(
@@ -168,6 +181,9 @@ async function route(req: Request, env: Env) {
         ? {
             ...reply.data,
             inference_provider: "openai",
+            document_plans: true,
+            full_configuration: true,
+            outcome_controls: true,
             scene_drafts: true,
             room_lookup: true,
             surfaces: true,
@@ -182,7 +198,7 @@ async function route(req: Request, env: Env) {
   if (op === "photo") {
     if (!req.headers.get("content-type")?.startsWith("multipart/form-data;"))
       return json({}, 415);
-    const bytes = await bounded(req, 1_600_000);
+    const bytes = await bounded(req, maxPhotoBytes + maxTurnBytes + 4096);
     const form = await new Response(bytes, {
       headers: { "content-type": req.headers.get("content-type")! },
     }).formData();
@@ -190,23 +206,33 @@ async function route(req: Request, env: Env) {
       image = form.get("photo");
     if (
       typeof meta !== "string" ||
-      meta.length > 24000 ||
       !image ||
       typeof image === "string" ||
       image.type !== "image/jpeg"
     )
       return json({}, 400);
+    if (Buffer.byteLength(meta) > maxTurnBytes || image.size > maxPhotoBytes)
+      throw new Failure(413, "invalid_size");
     payload = JSON.parse(meta);
     photo = normalizedPhoto(new Uint8Array(await image.arrayBuffer()));
   } else {
     if (!req.headers.get("content-type")?.startsWith("application/json"))
       return json({}, 415);
-    payload = JSON.parse((await bounded(req, 24000)).toString("utf8"));
+    payload = JSON.parse(
+      (
+        await bounded(
+          req,
+          op === "turn" ? maxTurnBytes : op === "propose" ? 96_000 : 24_000,
+        )
+      ).toString("utf8"),
+    );
   }
   if (op === "propose") {
     // The phone built this step from a surface it validated. No inference or
     // quota; it becomes the durable plan exactly as a model step would.
-    const proposal = proposeSchema.parse(payload);
+    const proposal = z
+      .union([proposeSchema, documentProposalSchema])
+      .parse(payload);
     const admission = await agent.control(session, "begin", {
       turn: proposal.id,
     });
@@ -242,7 +268,9 @@ async function route(req: Request, env: Env) {
   if (admission.code !== 200) return json(admission.data, admission.code);
   try {
     await access(env, bearer, home, instance, "reserve");
-    const decision = await infer(env, turn, photo);
+    const decision = await infer(env, turn, photo, fetch, () =>
+      access(env, bearer, home, instance, "reserve"),
+    );
     await access(env, bearer, home, instance, "check");
     const reply = await agent.finish(
       session,
@@ -250,6 +278,11 @@ async function route(req: Request, env: Env) {
       decision.steps,
       Boolean(photo),
     );
+    if (reply.code === 200 && decision.unsupported)
+      env.ENGINE_BACKLOG?.writeDataPoint({
+        blobs: [decision.unsupported],
+        doubles: [1],
+      });
     return json(
       {
         ...reply.data,
@@ -258,6 +291,7 @@ async function route(req: Request, env: Env) {
               text: decision.text,
               proposed: decision.steps.length > 0,
               room_query: decision.room_query,
+              ...(decision.outcome ? { outcome: decision.outcome } : {}),
               ...(decision.surface
                 ? { a2ui: expandSurface(decision.surface, turn.turn) }
                 : {}),
@@ -269,6 +303,7 @@ async function route(req: Request, env: Env) {
   } catch (error) {
     await agent.control(session, "abort", { turn: turn.turn });
     if (error instanceof Failure) throw error;
+    if (error instanceof z.ZodError) throw new Failure(502, "invalid_proposal");
     throw new Failure(503, "inference_unavailable");
   }
 }

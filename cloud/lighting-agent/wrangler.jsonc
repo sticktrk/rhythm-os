@@ -13,6 +13,7 @@
   "secrets": {
     "required": ["OPENAI_API_KEY", "SUPABASE_URL", "SUPABASE_PUBLISHABLE_KEY"],
   },
+  "analytics_engine_datasets": [{"binding":"ENGINE_BACKLOG", "dataset":"lighting_engine_backlog"}],
   "durable_objects": {
     "bindings": [
       {

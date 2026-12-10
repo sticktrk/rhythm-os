@@ -151,6 +151,12 @@ pub type StoredLightRuntimeState = BTreeMap<String, BTreeMap<String, BTreeMap<St
 /// Each method loads/saves a single domain object. Implementations should
 /// be safe to call from any thread (`Send + Sync`).
 pub trait Storage: Send + Sync {
+    fn load_assistant_changes(&self) -> Result<Vec<crate::assistant::history::Change>> {
+        Ok(Vec::new())
+    }
+    fn save_assistant_changes(&self, _: &[crate::assistant::history::Change]) -> Result<()> {
+        anyhow::bail!("This storage does not support assistant change history")
+    }
     fn load_rooms(&self) -> Result<RoomManager>;
     fn save_rooms(&self, rooms: &RoomManager) -> Result<()>;
     fn load_trial_recovery(&self) -> Result<Vec<crate::scenes::StoredTrialRecovery>> {
@@ -161,6 +167,16 @@ pub trait Storage: Send + Sync {
     }
     fn load_light_profiles(&self) -> Result<StoredLightProfiles>;
     fn save_light_profiles(&self, config: &StoredLightProfiles) -> Result<()>;
+    /// Commit the shared profile, room offsets, and retirement of a consumed
+    /// preview together. Adapters must publish all three or leave them intact.
+    fn save_absorbed_lighting(
+        &self,
+        _profiles: &StoredLightProfiles,
+        _rooms: &RoomManager,
+        _consumed_trial: Option<&str>,
+    ) -> Result<AbsorbPersistence> {
+        anyhow::bail!("Storage does not support shared lighting transactions")
+    }
     fn load_location(&self) -> Result<StoredLocation>;
     fn save_location(&self, loc: &StoredLocation) -> Result<()>;
     fn load_pro_settings(&self) -> Result<Option<crate::pro_settings::ProSettings>> {
@@ -546,6 +562,14 @@ fn valid_pairing_hmac_key(key: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum AbsorbPersistence {
+    Durable,
+    /// The committed snapshot is visible, but the directory sync failed.
+    /// Its survival across power loss cannot be confirmed.
+    DurabilityUnknown,
+}
+
 /// Stored light profile configurations for persistence.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredLightProfiles {
@@ -772,6 +796,18 @@ pub struct FileStorage {
     /// Serializes catalog read-modify-write cycles. Always taken before
     /// `write_lock`.
     wifi_profiles_lock: std::sync::Mutex<()>,
+    /// Serializes the shared Absorb commit with ordinary room/profile/trial writes.
+    lighting_lock: std::sync::Mutex<()>,
+}
+
+const ABSORB_COMMIT: &str = "absorbed-lighting.json";
+
+#[derive(Serialize, Deserialize)]
+struct AbsorbedLighting {
+    rooms: RoomManager,
+    profiles: StoredLightProfiles,
+    /// None leaves the recovery file untouched, including on Undo.
+    trials: Option<Vec<crate::scenes::StoredTrialRecovery>>,
 }
 
 /// Integration state that is portable only together with its secret runtime
@@ -967,15 +1003,63 @@ impl FileStorage {
         let dir = std::path::PathBuf::from(dir);
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("Failed to create data dir: {}", dir.display()))?;
-        Ok(Self {
+        let storage = Self {
             dir,
             write_lock: std::sync::Mutex::new(()),
             wifi_profiles_lock: std::sync::Mutex::new(()),
-        })
+            lighting_lock: std::sync::Mutex::new(()),
+        };
+        // Runs before startup restoration, and before the supported handoff to an older binary.
+        storage.finish_absorb()?;
+        Ok(storage)
     }
 
     fn file_path(&self, name: &str) -> std::path::PathBuf {
         self.dir.join(name)
+    }
+
+    fn lighting_guard(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        self.lighting_lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("lighting storage lock"))
+    }
+
+    fn pending_absorb(&self) -> Result<Option<AbsorbedLighting>> {
+        match std::fs::read(self.file_path(ABSORB_COMMIT)) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn materialize_absorb(&self, commit: &AbsorbedLighting) -> Result<()> {
+        self.write_atomic_durable(
+            "light_profiles.json",
+            &serde_json::to_vec_pretty(&commit.profiles)?,
+        )?;
+        self.write_atomic_durable("rooms.json", &serde_json::to_vec_pretty(&commit.rooms)?)?;
+        if let Some(trials) = &commit.trials {
+            self.write_atomic_durable("light-trial-recovery.json", &serde_json::to_vec(trials)?)?;
+        }
+        self.remove_if_exists_durable(ABSORB_COMMIT)
+    }
+
+    fn finish_absorb(&self) -> Result<()> {
+        if let Some(commit) = self.pending_absorb()? {
+            // A previous writer may have renamed the record but failed to
+            // fsync its directory. Establish durability before changing mirrors.
+            self.sync_directory_chain(&self.dir, true)?;
+            self.materialize_absorb(&commit)?;
+        }
+        Ok(())
+    }
+
+    fn read_trial_file(&self) -> Result<Vec<crate::scenes::StoredTrialRecovery>> {
+        match std::fs::read(self.file_path("light-trial-recovery.json")) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn lock_wifi_profiles(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
@@ -1364,32 +1448,96 @@ fn validate_integration_backup_path(path: &str) -> Result<std::path::PathBuf> {
 }
 
 impl Storage for FileStorage {
-    fn load_trial_recovery(&self) -> Result<Vec<crate::scenes::StoredTrialRecovery>> {
-        match std::fs::read(self.file_path("light-trial-recovery.json")) {
+    fn load_assistant_changes(&self) -> Result<Vec<crate::assistant::history::Change>> {
+        match std::fs::read(self.file_path("assistant-changes.json")) {
             Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(e.into()),
         }
     }
 
+    fn save_assistant_changes(&self, entries: &[crate::assistant::history::Change]) -> Result<()> {
+        self.write_atomic_secret_durable("assistant-changes.json", &serde_json::to_vec(entries)?)
+    }
+
+    fn save_absorbed_lighting(
+        &self,
+        profiles: &StoredLightProfiles,
+        rooms: &RoomManager,
+        consumed_trial: Option<&str>,
+    ) -> Result<AbsorbPersistence> {
+        let _guard = self.lighting_guard()?;
+        self.finish_absorb()?;
+        let trials = consumed_trial
+            .map(|id| -> Result<_> {
+                let mut trials = self.read_trial_file()?;
+                trials.retain(|r| r.id != id);
+                Ok(trials)
+            })
+            .transpose()?;
+        let commit = AbsorbedLighting {
+            rooms: rooms.clone(),
+            profiles: profiles.clone(),
+            trials,
+        };
+        if let Err(error) =
+            self.write_atomic_secret_durable(ABSORB_COMMIT, &serde_json::to_vec(&commit)?)
+        {
+            if self.file_path(ABSORB_COMMIT).try_exists().unwrap_or(true) {
+                warn!(target: "sys", "Cannot verify shared lighting commit durability: {error}");
+                return Ok(AbsorbPersistence::DurabilityUnknown);
+            }
+            return Err(error);
+        }
+        // The durable record is the commit point. Readers observe it directly
+        // until every legacy file has been replaced and synced. Writers must
+        // drain it before making a later edit so replay cannot overwrite that edit.
+        if let Err(e) = self.materialize_absorb(&commit) {
+            warn!(target: "sys", "Shared lighting committed; storage synchronization pending: {e}");
+        }
+        Ok(AbsorbPersistence::Durable)
+    }
+
+    fn load_trial_recovery(&self) -> Result<Vec<crate::scenes::StoredTrialRecovery>> {
+        let _guard = self.lighting_guard()?;
+        if let Some(trials) = self.pending_absorb()?.and_then(|c| c.trials) {
+            return Ok(trials);
+        }
+        self.read_trial_file()
+    }
+
     fn save_trial_recovery(&self, records: &[crate::scenes::StoredTrialRecovery]) -> Result<()> {
+        let _guard = self.lighting_guard()?;
+        self.finish_absorb()?;
         self.write_atomic_durable("light-trial-recovery.json", &serde_json::to_vec(records)?)
     }
 
-    fn load_rooms(&self) -> Result<rhythm_core::room::RoomManager> {
+    fn load_rooms(&self) -> Result<RoomManager> {
+        let _guard = self.lighting_guard()?;
+        if let Some(commit) = self.pending_absorb()? {
+            return Ok(commit.rooms);
+        }
         self.read_json("rooms.json")
     }
 
-    fn save_rooms(&self, rooms: &rhythm_core::room::RoomManager) -> Result<()> {
+    fn save_rooms(&self, rooms: &RoomManager) -> Result<()> {
+        let _guard = self.lighting_guard()?;
+        self.finish_absorb()?;
         let data = serde_json::to_string_pretty(rooms)?;
         self.write_atomic("rooms.json", data.as_bytes())
     }
 
     fn load_light_profiles(&self) -> Result<StoredLightProfiles> {
+        let _guard = self.lighting_guard()?;
+        if let Some(commit) = self.pending_absorb()? {
+            return Ok(commit.profiles);
+        }
         self.read_json("light_profiles.json")
     }
 
     fn save_light_profiles(&self, config: &StoredLightProfiles) -> Result<()> {
+        let _guard = self.lighting_guard()?;
+        self.finish_absorb()?;
         let data = serde_json::to_string_pretty(config)?;
         self.write_atomic("light_profiles.json", data.as_bytes())
     }
@@ -2306,8 +2454,11 @@ impl Storage for FileStorage {
     }
 
     fn clear_factory_reset_state(&self) -> Result<()> {
+        let _guard = self.lighting_guard()?;
         for name in [
             "rooms.json",
+            "assistant-changes.json",
+            "assistant-changes.json.tmp",
             "light-trial-recovery.json",
             "light-trial-recovery.json.tmp",
             "managed-ha-lights.json",
@@ -2340,6 +2491,8 @@ impl Storage for FileStorage {
         ] {
             self.remove_if_exists(name)?;
         }
+        self.remove_if_exists_durable("absorbed-lighting.json.tmp")?;
+        self.remove_if_exists_durable(ABSORB_COMMIT)?;
         // Delete the combined source of truth only after both legacy mirrors.
         // Its durable removal is the authority-state reset commit point: a
         // crash before it retains the prior complete snapshot, while a crash

@@ -1,6 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 import '../../../config/feature_flags.dart';
+import '../../../providers/home_provider.dart';
+import '../../../services/customer_assistant_service.dart';
 import '../../../models/plan_tier.dart';
 import '../../../providers/subscription_provider.dart';
 import '../../../widgets/plan_tier_modal.dart';
@@ -20,7 +22,20 @@ class AccountSection extends StatelessWidget {
     final subscription = context.watch<SubscriptionProvider>();
     final isSignedIn = user != null && !user!.isAnonymous;
     final isAnonymous = user != null && user!.isAnonymous;
+    final home = isSignedIn ? context.watch<HomeProvider?>()?.currentHome : null;
     final rows = <Widget>[
+      if (isSignedIn && home != null && home.ownerId == user!.id) ...[
+        SettingsRow(
+            icon: Icons.person_remove_outlined,
+            label: 'Remove household member',
+            onTap: () =>
+                _manageAccess(context, home.id, home.name, member: true)),
+        SettingsRow(
+            icon: Icons.key_off_outlined,
+            label: 'Revoke support access',
+            onTap: () =>
+                _manageAccess(context, home.id, home.name, member: false)),
+      ],
       // Profile (email) is shown inside App Settings, not here — top-of-Settings
       // only surfaces a sign-in call to action while signed out.
       if (FeatureFlags.auxSignIn && !isSignedIn)
@@ -68,6 +83,84 @@ class AccountSection extends StatelessWidget {
         SettingsGroup(children: rows),
       ],
     );
+  }
+
+  Future<void> _manageAccess(
+      BuildContext context, String homeId, String homeName,
+      {required bool member}) async {
+    final service = CustomerAssistantService.signedIn();
+    if (service == null) return;
+    bool current() =>
+        context.mounted &&
+        service.isCurrentAccount() &&
+        context.read<HomeProvider>().currentHome?.id == homeId;
+    final title = member ? 'Remove household member' : 'Revoke support access';
+    String result;
+    try {
+      final list = await service.call(
+          member ? 'list_home_members' : 'list_home_hubs', {'home_id': homeId});
+      if (!context.mounted || !current()) return;
+      final items = (list[member ? 'members' : 'hubs'] as List)
+          .whereType<Map>()
+          .where(
+              (e) => !member || (e['is_self'] != true && e['role'] != 'owner'));
+      final key = member ? 'member_id' : 'hub_id';
+      String name(Map row) => (row['display_name'] ?? row[key]).toString();
+      final row = await showDialog<Map>(
+          context: context,
+          builder: (ctx) =>
+              SimpleDialog(title: Text('$title · $homeName'), children: [
+                if (items.isEmpty)
+                  const Padding(
+                      padding: EdgeInsets.all(16),
+                      child: Text('No eligible entries.')),
+                for (final entry in items)
+                  SimpleDialogOption(
+                      onPressed: () => Navigator.pop(ctx, entry),
+                      child: Text(name(entry))),
+                SimpleDialogOption(
+                    onPressed: () => Navigator.pop(ctx),
+                    child: const Text('Cancel')),
+              ]));
+      if (row == null || !current()) return;
+      final args = {
+        'change': member ? 'remove_member' : 'revoke_support',
+        'home_id': homeId,
+        key: row[key]
+      };
+      final review = await service.call('plan_customer_change', args);
+      if (!context.mounted || !current()) return;
+      if (review['status'] != 'review' ||
+          args.keys.any((k) => review[k] != args[k])) {
+        throw StateError('Stale review');
+      }
+      final approve = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+                  title: Text(title),
+                  content: Text(member
+                      ? 'Remove ${name(row)} from $homeName?'
+                      : 'End support access to ${name(row)} in $homeName?'),
+                  actions: [
+                    TextButton(
+                        onPressed: () => Navigator.pop(ctx, false),
+                        child: const Text('Cancel')),
+                    FilledButton(
+                        onPressed: () => Navigator.pop(ctx, true),
+                        child: Text(member ? 'Remove' : 'Revoke'))
+                  ]));
+      if (approve != true || !current()) return;
+      final receipt = await service.confirmAccountChange(review);
+      result = receipt['status'] == 'applied'
+          ? (member ? 'Member removed.' : 'Support access revoked.')
+          : 'Check the current access before trying again.';
+    } catch (_) {
+      result = 'The account service could not verify this change.';
+    }
+    if (context.mounted && current()) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(result)));
+    }
   }
 }
 

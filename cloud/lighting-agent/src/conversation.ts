@@ -202,8 +202,7 @@ export class LightingConversation extends Agent<Env, Snapshot | null> {
         const allowed =
           step.operation === "plan_home_scene_edit"
             ? ["verified", "rejected", "queued", "partial"]
-            : step.operation === "plan_generated_home_scene" ||
-                step.operation === "plan_room_tuning"
+            : step.operation.startsWith("plan_")
               ? ["verified", "rejected"]
               : [];
         if (!allowed.includes(parsed.data)) return result(409);

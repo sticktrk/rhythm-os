@@ -530,7 +530,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 400));
     expect(find.text('FREE DURING PREVIEW'), findsOneWidget);
     expect(find.text('Connect your Rhythm account'), findsOneWidget);
-    expect(find.text('Lighting assistant'), findsOneWidget);
+    expect(find.text('AI Assistant'), findsOneWidget);
     expect(find.text('Remote access tunnel'), findsOneWidget);
   });
 
@@ -1176,6 +1176,7 @@ void main() {
     expect(reportBugTop, lessThan(scheduleTop));
     expect(scheduleTop, lessThan(lightingTop));
     expect(lightingTop, lessThan(settingsTop));
+    expect(settingsTop, lessThan(tester.getTopLeft(find.text('AI Assistant')).dy));
 
     await tester.tap(find.text('Report / Request'));
     await tester.pump();

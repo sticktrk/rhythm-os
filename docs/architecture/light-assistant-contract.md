@@ -37,6 +37,20 @@ schemas changes the hash automatically.
 The server build version is diagnostic metadata. Clients gate behavior on the
 contract schema and advertised operation IDs, never on version-string guesses.
 
+### Engine guidance
+
+Each operation lists its relevant `guidance_topics`. The contract includes the topic text, its MCP resource URI and the scenario tests covering it. MCP clients can discover these resources with `resources/list` and load an individual topic with `resources/read`. The contract hash includes the topics. Changing a covered operation requires reviewing its guidance and refreshing the operation signatures with `assistant_read_policy --guidance-signatures`.
+
+### Room day preview
+
+Call `read_profile_curve` with `view: "day"` and the selected `room_id` to inspect the room’s settled profile targets across 48 half-hours. A room tuning, offset or profile-override plan includes paired before/after samples. Scoped room-mode default reviews also compare the selected room across its next mode transition. A hub-wide mode or schedule review can show one identified room where the engine can resolve the change. The hub resolves the mode, room defaults, solar boundaries and saved overrides. A scene binding and unavailable device readback limit what the chart can establish about the physical lights.
+
+### Recent changes and undo
+
+`read_change_history` lists the latest 64 reviewed attempts on the selected hub. Each entry identifies the plan, the receipt status and whether the hub can build an inverse plan. Call `plan_revert_change` with its `change_id` to review the inverse. It checks the saved result against a fresh preview, and the normal apply operation checks freshness again at confirmation. An owner can confirm on the phone. External agents use their usual approval policy.
+
+The journal stays on the originating installation and survives restart. An interrupted apply can have an unverified outcome. Physical operations and changes with side effects the hub cannot restore have no automatic inverse. Factory reset removes the local history.
+
 ### `GET /api/assistant/topology`
 
 Returns a fresh public topology node array with:
@@ -83,7 +97,7 @@ identifies the person, the surface to open and the hub on which to resume.
 | “A little brighter” or “warmer at this brightness” | Read the current room output, then use the brightness or warmth adjustment. Check the returned per-light evidence. |
 | “Try this color on one lamp” | Use `audition_light` with the delegated lamp ID and its output. The trial expires after one minute. Use its trial ID to end it early. Lamps with a room-only route require a room-wide preview. |
 | “Keep the kitchen brighter after dusk” | Inspect the active mode and profile. Preview a room tuning and compare dusk and later samples before applying it. |
-| “Show me an hour earlier” | Try a negative offset. Undo the returned trial, keep a room offset, or review Absorb's shared profile and offset changes. |
+| “Show me an hour earlier” | Try a negative offset. Undo the returned trial, review a lasting room offset, or review Absorb's shared profile and offset changes. |
 | “Why didn't the hall turn on?” | Start a short walk for the chosen sensor. Inspect detection, targets, room policy, dispatch and fresh light observations. Review a target repair, then walk again. |
 | “Change my saved lighting” | Discover scene, schedule, transition, profile, binding and room-preference plans. The preview names the affected settings and the apply arguments. |
 

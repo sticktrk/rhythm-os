@@ -40,6 +40,9 @@ exit "${TEST_PUBLISH_EXIT:-0}"
         environ.start()
         self.addCleanup(environ.stop)
         source = Path(__file__).resolve().parents[1] / 'os/scripts'
+        checks = self.repo / 'tools/ci'
+        checks.mkdir(parents=True)
+        shutil.copy2(source.parents[1] / 'ci/lighting_release_evaluations.py', checks)
         scripts = self.repo / 'tools/os/scripts'
         (scripts / 'lib').mkdir(parents=True)
         for name in ['release.sh', 'promote-stable.sh', 'verify-beta-release.sh',

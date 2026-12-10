@@ -64,13 +64,12 @@ deletion are handoffs to the resident.
 
 ## Model and telemetry boundary
 
-Guided tools in the resident app and staff console run locally. Rhythm Pro also
-offers a hosted lighting chat. When a signed-in resident opens chat on a locally
-paired owner phone, the app requests a revocable agent credential and stores
-it in device secure storage scoped to the account and installation. The app
-reuses existing access. An owner revocation requires an explicit reconnect on
-the local network. Away from home the hub also requires an enabled tunnel and
-Remote MCP. Guided tools remain available for older hubs and account or motion tasks.
+The mobile AI Assistant opens from the gear menu or Rhythm Pro. The phone
+uses the selected hub’s typed operation route with its verified owner token.
+Older hubs may offer the revocable agent transport. The assistant offers a
+retry when its hosted session is unavailable. Account settings provide member
+removal and support-access revocation. Away from home, agent access requires
+an enabled tunnel and Remote MCP.
 
 A conversation starts with a message. The phone resolves room names against
 live hub topology. A named room takes priority over the room just discussed.
@@ -82,9 +81,21 @@ Cloudflare Workers uses OpenAI for room descriptions, whole-home scene
 design and optional photo interpretation.
 [Resident lighting agent](../../cloud/lighting-agent/README.md)
 
-In the room-only chat, the phone reads a resolved room before sending its numerical and enumerated
-lighting values and supported adjustment types to the authenticated customer
-assistant function. An unresolved turn offers only conversation and local room
+When the Worker advertises `full_configuration`, the phone shares the names
+and lighting documents relevant to the resident’s request by default. Residents
+can disable sharing in the conversation. Once the phone resolves the scope,
+the model can request specific profile, schedule, scene, room, or device
+readings. The phone replaces identifiers with session references and includes
+only supported lighting fields. Model calls disable response storage. Durable
+progress retains reviewed plan arguments for recovery, which can include a
+name needed for the change. Operational metrics and durable progress omit
+the read documents, name lists and conversation text.
+
+Older Worker clients send their supported coarse room readings and capabilities.
+An earlier client that offers projected setting reads can send those values
+after the resident enables sharing. Older phones using the room-only Edge
+Function send a resolved room’s numerical and enumerated lighting values and
+adjustment types to the authenticated customer assistant function. An unresolved turn offers only conversation and local room
 discovery. Up to eight recent messages go to OpenAI with response storage
 disabled. Hub identifiers, credentials, inventory and raw readbacks stay on the
 phone. Room names typed by the resident can appear in their messages.

@@ -37,6 +37,7 @@ class RhythmAssistantOperation {
   final String location;
   final String invocationPath;
   final RhythmAssistantTier tier;
+  final List<String> guidanceTopics;
   final String confirmation;
   final String freshnessPrecondition;
   final String verification;
@@ -54,6 +55,7 @@ class RhythmAssistantOperation {
     this.location = 'hub',
     this.invocationPath = '',
     this.tier = RhythmAssistantTier.unknown,
+    this.guidanceTopics = const [],
     required this.confirmation,
     required this.freshnessPrecondition,
     required this.verification,
@@ -74,6 +76,8 @@ class RhythmAssistantOperation {
       invocationPath: json['invocation_path'] as String? ?? '',
       tier: RhythmAssistantTier.fromWire(json['tier']),
       effect: json['effect'] as String? ?? '',
+      guidanceTopics:
+          (json['guidance_topics'] as List? ?? []).whereType<String>().toList(),
       confirmation: json['confirmation'] as String? ?? '',
       freshnessPrecondition: json['freshness_precondition'] as String? ?? '',
       verification: json['verification'] as String? ?? '',
@@ -93,6 +97,7 @@ class RhythmAssistantContract {
   final String serverVersion;
   final String topologySnapshotPath;
   final List<RhythmAssistantOperation> operations;
+  final List<Map<String, dynamic>> guidanceTopics;
 
   const RhythmAssistantContract({
     required this.schemaVersion,
@@ -100,6 +105,7 @@ class RhythmAssistantContract {
     required this.serverVersion,
     required this.topologySnapshotPath,
     this.operations = const [],
+    this.guidanceTopics = const [],
   });
 
   factory RhythmAssistantContract.fromJson(Map<String, dynamic> json) {
@@ -112,6 +118,10 @@ class RhythmAssistantContract {
       contractSha256: json['contract_sha256'] as String? ?? '',
       serverVersion: json['server_version'] as String? ?? '',
       topologySnapshotPath: json['topology_snapshot_path'] as String? ?? '',
+      guidanceTopics: (json['guidance_topics'] as List? ?? [])
+          .map(jsonMap)
+          .nonNulls
+          .toList(),
       operations: ((json['operations'] as List<dynamic>?) ?? const [])
           .map(jsonMap)
           .nonNulls

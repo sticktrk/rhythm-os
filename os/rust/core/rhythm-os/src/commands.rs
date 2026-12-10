@@ -372,6 +372,21 @@ fn warning_uses_custom_profile(mode_configs: &[ModeConfig], mode: RhythmMode) ->
         .is_some()
 }
 
+pub(crate) fn merge_mode_configs(
+    mut current: Vec<ModeConfig>,
+    updates: Vec<ModeConfig>,
+) -> Vec<ModeConfig> {
+    for mut update in updates {
+        update.normalize_profile_ids();
+        if let Some(previous) = current.iter_mut().find(|config| config.mode == update.mode) {
+            *previous = update;
+        } else {
+            current.push(update);
+        }
+    }
+    current
+}
+
 pub(crate) fn validate_mode_configs(configs: &[ModeConfig]) -> Result<()> {
     for config in configs {
         for room_default in &config.room_defaults {
@@ -1199,7 +1214,7 @@ pub struct RoomProfileSettingsPatch {
 }
 
 impl RoomProfileSettingsPatch {
-    fn apply_to(&self, settings: &mut RoomProfileSettings) {
+    pub(crate) fn apply_to(&self, settings: &mut RoomProfileSettings) {
         if self.clear_all {
             // Schedule membership has its own authority endpoint. A generic
             // profile reset must not silently re-enroll this target in the
@@ -7094,6 +7109,30 @@ pub(crate) fn do_home_scene_apply_reviewed(
 /// Lane key for lights the engine dispatches itself (no composite controller
 /// or a legacy engine-only room).
 const HOME_SCENE_ENGINE_LANE: &str = "engine";
+
+/// Expand the same eligible target set used by the reviewed scene dispatcher.
+pub(crate) fn reviewed_home_scene_targets(
+    s: &AppState,
+    mode: crate::scenes::HomeSceneTargetMode,
+) -> Result<Vec<String>> {
+    let runtime = s
+        .hub_runtime()
+        .ok_or_else(|| anyhow::anyhow!("Lighting runtime is offline."))?;
+    let mut ids = match mode {
+        crate::scenes::HomeSceneTargetMode::Rooms => {
+            home_scene_targets_locked(s, &runtime).eligible
+        }
+        crate::scenes::HomeSceneTargetMode::Devices => {
+            home_scene_device_targets_locked(s, &runtime)
+                .eligible
+                .into_iter()
+                .map(|target| target.node_id)
+                .collect()
+        }
+    };
+    ids.retain(|id| s.rhythm_automation_allowed_for_node(id));
+    Ok(ids)
+}
 
 /// One light the device-mode whole-home apply addresses.
 struct HomeSceneDeviceTarget {
@@ -13272,7 +13311,8 @@ pub(super) fn do_settings_set_internal_reviewed(
 
         let mut modes_updated = false;
         if let Some(configs) = mode_configs {
-            s.set_mode_configs(configs);
+            let updated = merge_mode_configs(s.mode_configs(), configs);
+            s.set_mode_configs(updated);
             modes_updated = true;
         }
         if let Some(transitions) = mode_transitions {
@@ -14974,6 +15014,7 @@ fn advance_held_scene_schedule_mode(
 
 fn validate_imported_backup_configuration(configuration: &BackupConfiguration) -> Result<()> {
     validate_mode_configs(&configuration.mode_configs)?;
+    validate_import_profiles(&configuration.profiles)?;
 
     let mut schedule_ids = HashSet::new();
     for schedule in &configuration.light_schedules {
@@ -14990,7 +15031,17 @@ fn validate_imported_backup_configuration(configuration: &BackupConfiguration) -
     let scenes = normalized_scene_map(configuration.scenes.clone())?;
     let valid_scene_ids = valid_scene_ids_from_map(&scenes);
 
+    let mut imported_profiles =
+        crate::factory_default_config::factory_default_light_profile_config_map();
+    imported_profiles.extend(
+        configuration
+            .profiles
+            .iter()
+            .cloned()
+            .map(|p| (p.id.clone(), p)),
+    );
     for room in &configuration.rooms {
+        validate_profile_overrides(&room.room_profile, &imported_profiles)?;
         room_flags_for_target_state(room.state)?;
         validate_room_profile_settings(
             &room.id,
@@ -15085,6 +15136,40 @@ fn validate_imported_backup_schedule_references(
         }
     }
 
+    Ok(())
+}
+
+/// Includes the legacy fixed-brightness encoding used by earlier idle-profile editors.
+pub(crate) fn validate_profile_document(config: &LightProfileConfig) -> Result<(), &'static str> {
+    let mut normalized = config.clone();
+    rhythm_core::normalize_builtin_state_profile_config(&mut normalized);
+    normalized.normalize_float_precision();
+    normalized.validate()
+}
+
+pub(crate) fn validate_profile_overrides(
+    settings: &RoomProfileSettings,
+    profiles: &BTreeMap<String, LightProfileConfig>,
+) -> Result<()> {
+    for id in settings.profile_overrides.keys() {
+        let mut effective = profiles
+            .get(id)
+            .ok_or_else(|| anyhow::anyhow!("Unknown overridden light profile: {id}"))?
+            .clone();
+        settings.apply_to_config_for_profile(id, &mut effective);
+        validate_profile_document(&effective).map_err(anyhow::Error::msg)?;
+    }
+    Ok(())
+}
+
+fn validate_import_profiles(profiles: &[LightProfileConfig]) -> Result<()> {
+    let mut ids = HashSet::new();
+    for profile in profiles {
+        validate_profile_document(profile).map_err(anyhow::Error::msg)?;
+        if !ids.insert(&profile.id) {
+            return Err(anyhow::anyhow!("Duplicate profile ID."));
+        }
+    }
     Ok(())
 }
 
@@ -15354,6 +15439,7 @@ pub(crate) fn do_profile_bundle_import_reviewed(
         validate_current_light_schedule_references(state, &ids)?;
     }
 
+    validate_import_profiles(&profile.profiles)?;
     let imported_profiles = profile.profiles;
     let imported_scenes = normalized_scene_map(profile.scenes)?;
     let imported_power_save = profile.power_save;
@@ -15440,7 +15526,10 @@ fn apply_backup_configuration(
             .platform_context
             != "ha_addon";
     let imported_active_mode = configuration.active_mode;
-    let imported_mode_configs = configuration.mode_configs;
+    let imported_mode_configs = merge_mode_configs(
+        rhythm_core::default_mode_configs(),
+        configuration.mode_configs,
+    );
     let imported_mode_transitions = configuration.mode_transitions;
     let imported_light_schedules = configuration.light_schedules;
     let imported_scenes = normalized_scene_map(configuration.scenes)?;
@@ -15559,10 +15648,20 @@ pub fn do_backup_restore(state: &SharedState, bundle: BackupBundle) -> Result<St
     // original configured-hub set is still available, before either the
     // authority-state commit or stored-hub bootstrap can observe it.
     migrate_legacy_backup_external_room_automation_policy(&mut installation);
-    let valid_profile_ids = valid_import_profile_ids(&bundle.configuration.profiles);
+    let mut restored_profiles = factory_default_light_profile_config_map();
+    restored_profiles.extend(
+        bundle
+            .configuration
+            .profiles
+            .iter()
+            .cloned()
+            .map(|p| (p.id.clone(), p)),
+    );
+    let valid_profile_ids = restored_profiles.keys().cloned().collect();
     let scene_ids =
         valid_scene_ids_from_map(&normalized_scene_map(bundle.configuration.scenes.clone())?);
     for room in installation.rooms.iter() {
+        validate_profile_overrides(&room.profile_settings, &restored_profiles)?;
         validate_room_profile_settings(
             &room.id,
             &room.profile_settings,
@@ -17750,6 +17849,7 @@ pub(crate) fn do_config_set_reviewed(
 ) -> Result<()> {
     rhythm_core::normalize_builtin_state_profile_config(&mut config);
     config.normalize_float_precision();
+    config.validate().map_err(anyhow::Error::msg)?;
 
     let curve_desc = match &config.curve {
         rhythm_core::LightCurveShape::SuperGaussian { direct_color, .. } => {
@@ -17793,6 +17893,30 @@ pub(crate) fn do_config_set_reviewed(
         if !s.light_profile_configs.contains_key(&config.id) {
             return Err(anyhow::anyhow!("Unknown light profile: {}", config.id));
         }
+        if let Some(runtime) = s.hub_runtime() {
+            for node in runtime.engine_all_effective_node_snapshots() {
+                if node
+                    .profile_settings
+                    .profile_overrides
+                    .contains_key(&config.id)
+                {
+                    let mut effective = config.clone();
+                    node.profile_settings
+                        .apply_to_config_for_profile(&config.id, &mut effective);
+                    validate_profile_document(&effective).map_err(anyhow::Error::msg)?;
+                }
+            }
+        }
+        if let Some(storage) = &s.storage {
+            let mut projected = crate::storage::StoredLightProfiles::from_state(
+                &s.light_profile_configs,
+                &s.runtime_config,
+            );
+            if let Some(previous) = projected.profiles.iter_mut().find(|p| p.id == config.id) {
+                *previous = config.clone();
+            }
+            storage.save_light_profiles(&projected)?;
+        }
         let updates_active_profile = config.id == s.active_mode_profile_id();
         s.set_light_profile_config(config.clone());
         if updates_active_profile {
@@ -17814,7 +17938,6 @@ pub(crate) fn do_config_set_reviewed(
             s.light_dispatch_generation
         };
         let active_mode = s.active_mode;
-        persist_light_profiles_locked(&s);
         (
             s.hub_runtime(),
             should_apply_outputs,
@@ -19330,6 +19453,10 @@ pub(crate) fn do_node_preferences_set_inner_reviewed(
     let mut profile_settings = snap.profile_settings.clone();
     if let Some(patch) = room_profile {
         patch.apply_to(&mut profile_settings);
+        if patch.profile_overrides.is_some() {
+            let s = state.lock().map_err(|_| anyhow::anyhow!("lock"))?;
+            validate_profile_overrides(&profile_settings, &s.light_profile_configs)?;
+        }
     }
     if profile_settings.light_schedule.is_some() && profile_settings.room_schedule.is_some() {
         return Err(anyhow::anyhow!(
@@ -34693,7 +34820,7 @@ mod tests {
     }
 
     #[test]
-    fn backup_configuration_missing_light_breaker_defaults_disabled() {
+    fn backup_configuration_missing_light_breaker_defaults_enabled() {
         let configuration: BackupConfiguration = serde_json::from_value(serde_json::json!({
             "power_save": false,
             "active_mode": "day",
@@ -34704,7 +34831,7 @@ mod tests {
         }))
         .unwrap();
 
-        assert!(!configuration.light_breaker_enabled);
+        assert!(configuration.light_breaker_enabled);
     }
 
     #[test]

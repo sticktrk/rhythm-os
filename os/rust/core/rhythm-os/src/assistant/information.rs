@@ -20,6 +20,8 @@ pub(super) fn operations() -> Vec<LightAssistantOperationDto> {
     let empty = || object_schema(&[], json!({}));
     let result = || json!({"type":"object"});
     vec![
+        operation("read_change_history", "List recent reviewed changes on this hub and their verified undo availability.", OperationTier::Read, empty(), json!({"type":"object","required":["changes"],"properties":{"changes":{"type":"array"}}})),
+        operation("plan_revert_change", "Preview restoration of one saved change. Review and confirm the returned native plan before applying.", OperationTier::Read, object_schema(&["change_id"], json!({"change_id":string_schema("ID from this hub's change history")})), result()),
         operation("read_plan_outcome", "Read the outcome of your reviewed plan after requesting owner approval.", OperationTier::Read, object_schema(&["plan_id"], json!({"plan_id":string_schema("Plan ID from this credential’s preview")})), result()),
         operation("read_hub_status", "Read this installation's identity, platform, version, light breaker and integration connectivity before diagnosing unavailable lights.", OperationTier::Read, empty(), result()),
         operation("read_lighting_state", "Read the current canonical room and light states. Check each light's evidence before claiming a physical change.", OperationTier::Read, empty(), result()),
@@ -33,6 +35,12 @@ pub(super) fn call(
     id: &str,
     args: Value,
 ) -> Result<Value, LightAssistantError> {
+    if id == "read_change_history" {
+        let mut app = state
+            .lock()
+            .map_err(|_| LightAssistantError::internal("state_unavailable", "Hub unavailable"))?;
+        return history::list(&mut app);
+    }
     if id == "read_lighting_state" {
         return commands::build_nodes_state(state)
             .ok()

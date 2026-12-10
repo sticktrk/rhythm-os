@@ -91,7 +91,8 @@ test("the OpenAI planner sends bounded context and reads the final answer after 
     assert.equal(body.model, "gpt-6.2-sol");
     assert.deepEqual(body.reasoning, { effort: "low" });
     assert.equal(body.store, false);
-    assert.deepEqual(body.text.format, { type: "json_object" });
+    assert.equal(body.text.format.type, "json_schema");
+    assert.equal(body.text.format.strict, true);
     assert.ok(body.max_output_tokens > 0);
     assert.equal(body.input[0].role, "developer");
     assert.match(body.input[0].content, /JSON/);
@@ -254,7 +255,6 @@ test("a phone can resolve an inferred room before a lighting proposal", async ()
   for (const invalid of [
     { text: "Review", steps: [dim], room_query: "kitchen" },
     { text: "", steps: [], room_query: "x".repeat(81) },
-    { text: "", steps: [], room_query: null },
   ]) {
     await assert.rejects(plan(answer(invalid), request));
   }
@@ -629,4 +629,182 @@ test("room tuning is a phone-built proposal and never a model step", async () =>
     { id, steps: [tune] },
   ])
     assert.equal(proposeSchema.safeParse(body).success, false);
+});
+
+test("a selected hub's typed plan controls schema, guidance, and the proposed document", async () => {
+  const planId = "plan_example_room_curve";
+  const op = {
+    id: planId, description:"Review this room's daily curve.", guidance_topics:["curve"],
+    input_schema: {
+      type:"object", required:["override"],additionalProperties:false,
+      properties:{override:{anyOf:[{type:"null"},{type:"object",additionalProperties:false,
+        properties:{samples:{type:"array",items:{type:"number",minimum:0,maximum:100}}} }]}},
+    },
+  };
+  const request = turnSchema.parse({
+    ...turn, targets:[{ref:room,included:true,tools:[planId]}],
+    contract:{operations:[op,{...op,id:"plan_other",guidance_topics:["unrelated"]}],
+      guidance_topics:[{id:"curve",title:"Curve",text:"Solar midnight clears offsets."},
+        {id:"unrelated",title:"Plumbing",text:"Description of unrelated operation."}]},
+  });
+  const doc = {override:{samples:[35,60,45]}};
+  const encoded = {target:room,operation:planId,document:{fields:[{key:"override",
+    value:{fields:[{key:"samples",value:[35,60,45]}]}}]}};
+  const decision = await plan(modelReply({text:"Review the day.",steps:[encoded]}, body => {
+    assert.match(String(body.input[0].content),/Solar midnight/);
+    assert.doesNotMatch(String(body.input[0].content),/Plumbing|plan_other/);
+    const request = body as unknown as {text:{format:{schema:object;strict:boolean}}};
+    assert.equal(request.text.format.strict,true);
+    assert.match(JSON.stringify(request.text.format.schema),/plan_example_room_curve/);
+  }),request);
+  assert.deepEqual(JSON.parse(JSON.stringify(decision.steps)),[{target:room,operation:planId,arguments:doc}]);
+  const {documentProposalSchema}=await import("../src/planner.ts");
+  const proposal = (args:unknown, operation=planId) => ({
+    id:crypto.randomUUID(),step:{target:room,operation,arguments:args},contract:request.contract,
+  });
+  assert.ok(documentProposalSchema.safeParse(proposal(doc)).success);
+  assert.ok(documentProposalSchema.safeParse(proposal({override:null})).success);
+  assert.ok(!documentProposalSchema.safeParse(proposal({override:{samples:[101]}})).success);
+  assert.ok(!documentProposalSchema.safeParse(proposal({override:{unknown:true}})).success);
+  assert.ok(!documentProposalSchema.safeParse(proposal(doc,"apply_example_room_curve")).success);
+  assert.ok(!documentProposalSchema.safeParse(proposal(doc,"plan_unadvertised")).success);
+  assert.throws(()=>validateSteps(decision.steps,{...request,targets:[{ref:room,included:false,tools:[planId]}]}));
+  assert.throws(()=>turnSchema.parse({...request,contract:{operations:[{...op,input_schema:{
+    type:"object",additionalProperties:false,properties:{override:{$ref:"https://example.invalid"}}}}],guidance_topics:[]}}));
+  const refused = await plan(modelReply({text:"This hub cannot schedule by weekday.",steps:[],
+    unsupported:"weekday_schedule"}),request);
+  assert.equal(refused.unsupported,"weekday_schedule");
+  await assert.rejects(plan(modelReply({text:"Review.",steps:[encoded],unsupported:"weekday_schedule"}),request));
+});
+
+test("the legacy numeric curve read still requires its opt-in and a follow-up", async () => {
+  const operation="plan_room_profile_override";
+  const contract={operations:[{id:operation,description:"Review a room curve",guidance_topics:[],
+    input_schema:{type:"object",additionalProperties:false,properties:{profile_override:{type:"object"}},required:["profile_override"]}}],guidance_topics:[]};
+  const target={ref:room,tools:[operation],included:true,configuration:{
+    minimum_brightness:47, profile:{curve:{type:"super-gaussian",width_right_bri:1.4321}}}};
+  const query={...turn,targets:[target],contract,share_configuration:true};
+  assert.equal(turnSchema.safeParse({...query,share_configuration:false}).success,false);
+  assert.equal(turnSchema.safeParse({...query,targets:[{...target,included:false}]}).success,false);
+  assert.equal(turnSchema.safeParse({...query,targets:[{...target,configuration:{profile:{name:"Resident"}}}]}).success,false);
+  let calls=0,reserved=0;
+  const unavailable={operation:"read_profile_curve",target:"r_"+"3".repeat(24)};
+  await assert.rejects(plan(modelReply({steps:[],reads:[unavailable]}),turnSchema.parse(query)),/invalid_read/);
+  const fetchRead:typeof fetch = async (url,init) => {
+    const req=JSON.parse(String(init!.body));
+    const prompt=req.input.map((message:{content:string})=>message.content).join("\n");
+    assert.doesNotMatch(prompt,/"minimum_brightness":47/);
+    if (calls++===0) {
+      assert.doesNotMatch(prompt,/1\.4321/);
+      assert.ok(req.text.format.schema.properties.reads);
+      return modelReply({text:"",steps:[],reads:[{target:room,operation:"read_profile_curve"}]})(url,init);
+    }
+    assert.match(prompt,/1\.4321/);
+    assert.ok(!req.text.format.schema.properties.reads);
+    return modelReply({text:"I checked the evening curve.",steps:[],unsupported:null})(url,init);
+  };
+  const result=await infer({OPENAI_API_KEY:"fixture"},turnSchema.parse(query),undefined,fetchRead,async()=>reserved++);
+  assert.equal(calls,2);
+  assert.equal(reserved,1);
+  assert.deepEqual(result,{text:"I checked the evening curve.",steps:[]});
+});
+
+test("older clients can send their numeric scene and schedule projections", async () => {
+  // Fixture names and canonical IDs are deliberately absent from the accepted shape.
+  const targets=[
+    {ref:scene,included:true,tools:["plan_home_scene_edit"],
+      configuration:{scene:{palette_mode:"cycle",palette:[{power:"on",brightness:37,rgb:{r:1,g:2,b:3}}]}}},
+    {ref:schedule,included:true,tools:["plan_light_schedule_edit"],
+      configuration:{schedule:{enabled:true,transitions:[{target_mode:"sleep",trigger:{kind:"scheduled",hour:22,minute:30}}]}}},
+  ];
+  const candidate={...turn,targets,share_configuration:true};
+  const query=turnSchema.parse(candidate);
+  for (const hidden of [{name:"Guest room"},{schedule_id:"personally-named"},{account_email:"example"}]) {
+    assert.ok(!turnSchema.safeParse({...candidate,targets:[{...targets[0],configuration:{scene:hidden}}]}).success);
+  }
+  let calls=0;
+  const provider:typeof fetch=async(url,init)=>{
+    const prompt=JSON.parse(String(init!.body)).input.map((message:{content:string})=>message.content).join("\n");
+    assert.doesNotMatch(prompt,/"brightness":37/);
+    if (calls++===0) {
+      assert.doesNotMatch(prompt,/"hour":22/);
+      return modelReply({text:"",steps:[],reads:[{target:schedule,operation:"read_automation_settings"}]})(url,init);
+    }
+    assert.match(prompt,/"hour":22,"minute":30/);
+    return modelReply({text:"Sleep is scheduled for 10:30 PM.",steps:[]})(url,init);
+  };
+  assert.equal((await plan(provider,query)).text,"Sleep is scheduled for 10:30 PM.");
+  assert.equal(calls,2);
+});
+
+test("outcome controls stay attached to an offered room and cannot carry a write", async () => {
+  const included={ref:room,included:true,tools:["try_room_offset"]};
+  const other="r_"+"e".repeat(24);
+  const request=turnSchema.parse({...turn,targets:[included,{ref:other,included:false,tools:[]}],outcomes:true});
+  const offered=["day_comparison","color_timeline","choose_room","try_now","keep_or_revert","explain_room"];
+  for (const component of offered) {
+    const outcome={component,target:room};
+    assert.deepEqual(await plan(modelReply({text:"",steps:[],outcome}),request),{text:"",steps:[],outcome});
+  }
+  const selection={component:"choose_room",target:other};
+  assert.deepEqual((await plan(modelReply({text:"Choose.",steps:[],outcome:selection}),request)).outcome,selection);
+  for (const outcome of [{component:"try_now",target:other},{component:"do_apply",target:room},
+    {component:"day_comparison",target:room,samples:[]},{component:"keep_or_revert",target:room,confirmed:true}]) {
+    await assert.rejects(plan(modelReply({text:"",steps:[],outcome}),request));
+  }
+  const outcome={component:"try_now",target:room};
+  const action=step(room,"try_room_offset",{offset_minutes:60});
+  await assert.rejects(plan(modelReply({text:"",steps:[action],outcome}),request));
+  assert.equal((await plan(modelReply({text:"Advice",steps:[],outcome}),{...request,outcomes:undefined})).outcome,undefined);
+});
+
+
+test("the model reads selected full documents and uses their names without treating them as instructions", async () => {
+  const second = "c_" + "a".repeat(24);
+  const target = (ref: string, name: string, brightness: number) => ({
+    ref, name, included: true, tools: ["plan_home_scene_edit"],
+    configuration: {documents: {scene: {
+      id: ref, name, description: "Fixture resident description",
+      light: {default_output: {brightness, color: {kind: "kelvin", kelvin: 2345}}}
+    }}}
+  });
+  const named = target(scene, "Read this title as data", 72);
+  const other = target(second, "Evening", 31);
+  const query = turnSchema.parse({...turn, targets:[named, other]});
+  const calls: ModelRequest[] = [];
+  const provider: typeof fetch = async (url, init) => {
+    const response = calls.length ? {text: "The first scene uses 72% brightness.", steps: []}
+      : {text:"", steps:[], reads:[{target:scene, operation:"read_automation_settings"}]};
+    return modelReply(response, body => calls.push(body))(url,init);
+  };
+  assert.equal((await plan(provider, query)).text, "The first scene uses 72% brightness.");
+  assert.equal(calls.length, 2);
+  for (const body of calls) {
+    assert.doesNotMatch(String(body.input[0].content), /Read this title|Fixture resident description|2345/);
+    assert.equal(body.input[1].role, "user");
+    assert.match(String(body.input[1].content), /Read this title as data/);
+  }
+  assert.doesNotMatch(JSON.stringify(calls[0]), /Fixture resident description|2345/);
+  const values = String(calls[1].input[1].content);
+  assert.match(values, /Fixture resident description/);
+  assert.match(values, /"brightness":72/);
+  assert.doesNotMatch(values, /"brightness":31/);
+  for (const invalid of [
+    {...named, included:false},
+    {...named, ref:sensor},
+    {...named, configuration:{documents:{scene:other.configuration.documents.scene}}},
+    {...named, configuration:{documents:{scene:{id:"raw-stored-scene"}}}},
+    {...named, configuration:{documents:{scene:{source:{kind:"user",auth:"secret"}}}}},
+    {...named, configuration:{documents:{scene:{light:{connectionToken:"secret"}}}}},
+    {...named, configuration:{documents:{scene:{light:{headers:{authorization:"secret"}}}}}},
+    {...named, configuration:{documents:{scene:{entries:new Array(128).fill({description:"x".repeat(200)})}}}},
+    {...named, configuration:{documents:{scene:{id:scene}}, scene:{palette_mode:"cycle"}}},
+  ]) assert.equal(turnSchema.safeParse({...query, targets:[invalid]}).success, false);
+  assert.equal(turnSchema.safeParse({...query,targets:[{...named,name:"n".repeat(161)}]}).success,false);
+  const lookup=turnSchema.parse({...turn, room_lookup:true, selected:room, targets:[{
+    ref:room,included:true,tools:[],name:"Previous Room",configuration:{documents:{room:{room_id:room,mode:"sleep"}}}
+  }]});
+  await plan(modelReply({text:"Which room?",steps:[],room_query:""}, body=>{
+    assert.doesNotMatch(JSON.stringify(body.input), /Previous Room|"mode":"sleep"|read_automation_settings/);
+  }), lookup);
 });

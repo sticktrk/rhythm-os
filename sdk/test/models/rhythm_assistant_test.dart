@@ -2,6 +2,32 @@ import 'package:rhythm_sdk/rhythm_sdk.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test('guidance is additive for older hubs and preserved for each operation',
+      () {
+    const op = {'id': 'read_profile_curve', 'tier': 'read'};
+    final older = RhythmAssistantContract.fromJson({
+      'operations': [op]
+    });
+    expect(older.guidanceTopics, isEmpty);
+    expect(older.operations.single.guidanceTopics, isEmpty);
+    const topic = {
+      'id': 'day-curve',
+      'title': 'Day curve',
+      'text': 'Compare the same hour.'
+    };
+    final current = RhythmAssistantContract.fromJson({
+      'operations': [
+        {
+          ...op,
+          'guidance_topics': ['day-curve']
+        }
+      ],
+      'guidance_topics': [topic]
+    });
+    expect(current.guidanceTopics.single, topic);
+    expect(current.operations.single.guidanceTopics, ['day-curve']);
+  });
+
   test('move plan preserves a nullable unassigned source in apply JSON', () {
     final plan = RhythmAssistantMovePlan.fromJson({
       'schema_version': 1,

@@ -4,8 +4,6 @@ import 'package:dio/dio.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 import 'package:rhythm_core/rhythm_core.dart' show DirectHubAccess;
-import 'package:rhythm_sdk/rhythm_sdk.dart';
-import 'package:supabase_flutter/supabase_flutter.dart' show FunctionException;
 
 import '../../providers/home_provider.dart';
 import '../../providers/server_sync_provider.dart';
@@ -18,7 +16,6 @@ import 'home_agent_chat.dart';
 import '../settings/dialogs/sign_in_modal.dart';
 import '../../widgets/assistant_chat_widgets.dart';
 import '../../widgets/connect_hub_screen.dart';
-import 'assistant_chat_screen.dart';
 
 class LightingChatScreen extends StatefulWidget {
   const LightingChatScreen(
@@ -28,7 +25,6 @@ class LightingChatScreen extends StatefulWidget {
       required this.current,
       required this.changes,
       required this.local,
-      required this.guided,
       this.openAgent,
       this.pairPhone,
       this.initialRoomId});
@@ -38,11 +34,12 @@ class LightingChatScreen extends StatefulWidget {
   final Listenable changes;
   final Future<HomeAgentClient?> Function()? openAgent;
   final bool local;
-  final VoidCallback guided;
   final String? initialRoomId;
   final Future<void> Function()? pairPhone;
 
-  static Future<void> show(BuildContext context) async {
+  static Future<void> show(BuildContext context,
+      {required AssistantEntry source, String? initialRoomId}) async {
+    unawaited(AnalyticsService().logAssistantOpened(source));
     if (CustomerAssistantService.signedIn() == null) {
       await SignInModal.show(context, returnToCaller: true);
       if (!context.mounted) return;
@@ -96,6 +93,7 @@ class LightingChatScreen extends StatefulWidget {
                     instance: instance,
                     current: () => ctx.mounted && current(),
                   ).open(reconnect: reconnect),
+                  initialRoomId: initialRoomId,
                   openAgent: () => HomeAgentClient.discover(
                       hub.homeId, instance, () => ctx.mounted && current()),
                   pairPhone: () => ConnectHubScreen.show(ctx),
@@ -104,7 +102,6 @@ class LightingChatScreen extends StatefulWidget {
                   account: account,
                   changes:
                       Listenable.merge([homes, sync, DirectHubAccess.changes]),
-                  guided: () => AssistantChatScreen.show(ctx, account: account),
                 )));
   }
 
@@ -113,17 +110,10 @@ class LightingChatScreen extends StatefulWidget {
 }
 
 class _LightingChatState extends State<LightingChatScreen> {
-  final _input = TextEditingController(), _scroll = ScrollController();
-  final _messages = <({bool resident, String text, bool share})>[];
-  List<RhythmTopologyNode> _choices = [];
   StreamSubscription<void>? _accountSub;
   LightingChatHub? _hub;
   HomeAgentClient? _agent;
-  RhythmTopologyNode? _room;
-  LightingProposal? _proposal;
   Object? _issue;
-  String? _trial;
-  CustomerAction _reading = {};
   bool _busy = false, _ended = false;
   bool get _active =>
       mounted &&
@@ -143,9 +133,8 @@ class _LightingChatState extends State<LightingChatScreen> {
     if (!mounted || _ended || _active) return;
     setState(() {
       _ended = true;
-      _messages.clear();
-      _input.clear();
-      _proposal = null;
+      _agent?.close();
+      _agent = null;
       _hub?.close();
       _hub = null;
     });
@@ -157,8 +146,6 @@ class _LightingChatState extends State<LightingChatScreen> {
     _accountSub?.cancel();
     _agent?.close();
     _hub?.close();
-    _scroll.dispose();
-    _input.dispose();
     super.dispose();
   }
 
@@ -186,271 +173,17 @@ class _LightingChatState extends State<LightingChatScreen> {
         hub.close();
         return;
       }
+      if (agent == null) {
+        hub.close();
+        setState(() => _issue = const _SessionUnavailable());
+        return;
+      }
       setState(() {
-        _agent = agent;
         _hub = hub;
-        _room = hub.rooms.length == 1
-            ? hub.rooms.single
-            : hub.rooms.where((r) => r.id == widget.initialRoomId).firstOrNull;
+        _agent = agent;
       });
     } catch (error) {
       if (_active) setState(() => _issue = error);
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  bool _lostAccess(Object error) {
-    if (error is! DioException) return false;
-    final status = error.response?.statusCode;
-    if (status != 401 && !(status == 403 && !widget.local)) return false;
-    setState(() {
-      _issue = status == 401 ? LightingChatAccessIssue.revoked : error;
-      _hub?.close();
-      _hub = null;
-      _room = null;
-      _proposal = null;
-      _trial = null;
-      _choices.clear();
-      _messages.clear();
-      _input.clear();
-    });
-    return true;
-  }
-
-  void _append(String text, {bool resident = false, bool share = true}) {
-    _messages.add((resident: resident, text: text, share: share));
-    _showLatest();
-  }
-
-  void _showLatest() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _scroll.hasClients) {
-        _scroll.jumpTo(_scroll.position.maxScrollExtent);
-      }
-    });
-  }
-
-  void _askRoom(List<RhythmTopologyNode> rooms) {
-    _choices = rooms.toList()..sort(LightingChatHub.roomOrder);
-    final names = [
-      for (final (i, room) in _choices.indexed)
-        '${i + 1}. ${_hub!.roomLabel(room)}'
-    ];
-    _append(
-        names.isEmpty
-            ? 'Your hub has no rooms yet. Add a room to control its lights.'
-            : 'Which room should I use? Reply with a name or number.\n${names.join('\n')}',
-        share: false);
-  }
-
-  Future<void> _send(String message) async {
-    final hub = _hub, prompt = message.trim();
-    if (!_active ||
-        _busy ||
-        hub == null ||
-        prompt.isEmpty ||
-        prompt.length > 1000 ||
-        _proposal != null) {
-      return;
-    }
-    final matches = hub.mentionedRooms(prompt);
-    final choice = hub.roomAnswer(prompt, _choices);
-    if (_choices.isNotEmpty && choice == null) {
-      final repeated = _choices
-          .where((room) => hub.roomAnswer(prompt, [room]) != null)
-          .toList();
-      if (repeated.length > 1 ||
-          LightingChatHub.roomAnswerNumber(prompt) != null) {
-        setState(() {
-          _input.clear();
-          _append(prompt, resident: true, share: false);
-          _askRoom(repeated.isEmpty ? _choices : repeated);
-        });
-        return;
-      }
-    }
-    if (choice == null &&
-        LightingChatHub.requestsSceneDesign(prompt,
-            mentionsRoom: matches.isNotEmpty)) {
-      setState(() {
-        _input.clear();
-        _choices = [];
-        _append(prompt, resident: true, share: false);
-        _append(
-            'Creating a scene requires the whole-home lighting assistant. You can still adjust an individual room here.',
-            share: false);
-      });
-      unawaited(
-          AnalyticsService().logLightingChatTurn(LightingChatOutcome.reply));
-      return;
-    }
-    final room = choice ??
-        (matches.length > 1
-            ? null
-            : matches.firstOrNull ?? (_choices.isEmpty ? _room : null));
-    final scope = choice != null
-        ? 'clarified'
-        : matches.length == 1
-            ? 'mentioned'
-            : room == null
-                ? 'unresolved'
-                : 'continuing';
-    setState(() {
-      _input.clear();
-      _choices = [];
-      _append(prompt, resident: true, share: choice == null);
-      if (room != null && room.id != _room?.id) {
-        _trial = null;
-        _room = room;
-      }
-      _busy = true;
-    });
-    var outcome = LightingChatOutcome.hubUnavailable;
-    try {
-      CustomerAction current = {};
-      if (room != null) {
-        current = await hub.call('explain_room_output', {'room_id': room.id});
-        if (!_active) return;
-        if (current['room_id'] != room.id) throw StateError('Room changed');
-      }
-      outcome = LightingChatOutcome.modelUnavailable;
-      final history = _messages.where((m) => m.share).toList();
-      final result = await widget.account.lightingChat({
-        'messages': [
-          for (final m
-              in history.skip(history.length > 8 ? history.length - 8 : 0))
-            {'role': m.resident ? 'user' : 'assistant', 'text': m.text}
-        ],
-        'scope': scope,
-        'tools': room == null ? <String>[] : hub.tools.toList(),
-        'room': lightingReading(current),
-      });
-      if (!_active) return;
-      if (result['rooms'] == 'clarify') {
-        setState(() => _askRoom(matches.length > 1 ? matches : hub.rooms));
-        outcome = LightingChatOutcome.reply;
-      } else if (result['rooms'] == 'list') {
-        setState(() => _append(
-            hub.rooms.isEmpty
-                ? 'Your hub has no rooms yet.'
-                : 'Your rooms are ${hub.rooms.map(hub.roomLabel).join(', ')}.',
-            share: false));
-        outcome = LightingChatOutcome.reply;
-      } else if (result['operation'] != null) {
-        if (room == null) {
-          throw const FormatException(
-              'A lighting change requires a resolved room');
-        }
-        final proposal = LightingProposal.parse(result, hub.tools);
-        setState(() {
-          _proposal = proposal;
-          _reading = lightingReading(current);
-        });
-        _showLatest();
-        outcome = LightingChatOutcome.proposal;
-      } else {
-        final text = result['text'];
-        if (text is! String || text.trim().isEmpty || text.length > 1000) {
-          throw const FormatException();
-        }
-        setState(() => _append(text));
-        outcome = LightingChatOutcome.reply;
-      }
-    } catch (e) {
-      if (_active) {
-        if (outcome == LightingChatOutcome.hubUnavailable && _lostAccess(e)) {
-          return;
-        }
-        setState(() => _append(switch (e) {
-              FunctionException(status: 429) =>
-                'You’ve reached today’s chat preview limit. Guided tools are still available.',
-              _ when outcome == LightingChatOutcome.hubUnavailable =>
-                'Could not read this room. Check the hub connection and try again.',
-              _ =>
-                'The AI service is unavailable. Try again or use Guided tools.',
-            }));
-      }
-    } finally {
-      if (mounted) setState(() => _busy = false);
-      unawaited(AnalyticsService().logLightingChatTurn(outcome));
-    }
-  }
-
-  Future<void> _apply({bool undo = false}) async {
-    final room = _room, hub = _hub, proposal = _proposal, trial = _trial;
-    if (!_active ||
-        _busy ||
-        room == null ||
-        hub == null ||
-        (undo ? trial == null : proposal == null)) {
-      return;
-    }
-    setState(() {
-      _busy = true;
-      _proposal = null;
-      _trial = null;
-      _append(undo ? 'Undo preview' : 'Apply ${proposal!.label}',
-          resident: true);
-    });
-    bool sent = false;
-    try {
-      // Revalidate the signed-in account before dispatching a reviewed change.
-      await widget.account.verifyChatSession();
-      if (!_active) return;
-      sent = true;
-      final result =
-          await hub.call(undo ? 'undo_room_trial' : proposal!.operation, {
-        'room_id': room.id,
-        if (undo) 'trial_id': trial else ...proposal!.arguments,
-      });
-      if (!_active) return;
-      final skippedRestore = undo &&
-          result['restored'] == false &&
-          const {
-            'skipped_missing_target',
-            'skipped_paused_target',
-            'skipped_changed_ownership'
-          }.contains(result['restoration']);
-      if (result['room_id'] != room.id ||
-          (result['server_acknowledged'] != true && !skippedRestore)) {
-        throw StateError('Unverified receipt');
-      }
-      final trialId = result['trial_id'];
-      if (!undo && trialId is String && hub.canUndo) _trial = trialId;
-      final lights = (result['light_readback'] as List? ?? const [])
-          .whereType<Map>()
-          .where((l) => l['control_scope'] != 'outside_ha_selection');
-      final fresh = lights
-          .where((l) =>
-              l['verification'] == 'fresh_device_readback' &&
-              l['observed'] is Map)
-          .length;
-      final target = [
-        if (result['canonical_brightness'] is num)
-          "${result['canonical_brightness']}%",
-        if (result['canonical_kelvin'] is num)
-          "${result['canonical_kelvin']} K",
-      ].join(' · ');
-      final receipt = [
-        undo
-            ? (result['restored'] == false
-                ? 'Preview ended. Restoration was skipped.'
-                : 'The hub ended the preview.')
-            : 'The hub accepted the adjustment.',
-        if (target.isNotEmpty) 'Room target $target.',
-        fresh == 0
-            ? 'No fresh lamp readings yet.'
-            : 'Fresh readings from $fresh of ${lights.length} managed lights.',
-      ].join(' ');
-      setState(() => _append(receipt));
-    } catch (error) {
-      if (_active) {
-        if (sent && _lostAccess(error)) return;
-        setState(() => _append(sent
-            ? 'The result is uncertain. Ask what the lights are doing to read the room again.'
-            : 'Sign in again to make changes. The request stopped before reaching the hub.'));
-      }
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -491,9 +224,14 @@ class _LightingChatState extends State<LightingChatScreen> {
       FormatException() ||
       DioException(response: Response(statusCode: 404)) =>
         (
-          'Update your hub to use lighting chat. Guided tools are available now.',
-          'Open guided tools',
-          widget.guided
+          'Update your hub to use AI Assistant.',
+          'Check connection',
+          () => _connect()
+        ),
+      _SessionUnavailable() => (
+          'AI Assistant is unavailable right now.',
+          'Try again',
+          () => _connect()
         ),
       _ => (
           'Your hub couldn’t open chat. Check that it’s online, then try again.',
@@ -509,131 +247,29 @@ class _LightingChatState extends State<LightingChatScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final hub = _hub, room = _room, proposal = _proposal;
-    if (_active && _agent != null && hub != null) {
+    final hub = _hub, agent = _agent;
+    if (_active && hub != null && agent != null) {
       return HomeAgentChat(
-          client: _agent!,
+          client: agent,
           hub: hub,
           current: () => _active,
-          initialRoomId: widget.initialRoomId,
-          guided: widget.guided);
+          initialRoomId: widget.initialRoomId);
     }
-    final enabled = _active && !_busy;
     return RhythmAssistantPage(
-      title: 'Lighting assistant',
-      actions: [
-        if (_active)
-          PopupMenuButton<void Function()>(
-            tooltip: 'More options',
-            enabled: !_busy,
-            icon: const Icon(Icons.more_horiz),
-            onSelected: (action) => action(),
-            itemBuilder: (_) => [
-              PopupMenuItem(
-                  value: widget.guided, child: const Text('Guided tools'))
-            ],
-          ),
-      ],
-      body: !_active
-          ? const Center(
-              child: Padding(
-                  padding: EdgeInsets.all(24),
-                  child: Text(
-                      'Your account or hub changed. Open a new chat to continue.')))
-          : Column(children: [
-              Expanded(
-                child: ListView(
-                    controller: _scroll,
-                    padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
-                    children: [
-                      if (hub == null && !_busy) _connectionHelp(),
-                      if (hub != null && _messages.isEmpty)
-                        LightingChatWelcome(
-                            tools: hub.tools,
-                            onPrompt: enabled ? _send : null,
-                            disclosure:
-                                'Chat shares your messages and room readings with OpenAI. You review each lighting change.'),
-                      for (final m in _messages)
-                        AssistantMessageBubble(
-                            resident: m.resident, text: m.text),
-                      if (_busy)
-                        AssistantWorking(
-                            label: hub == null
-                                ? 'Connecting to your hub…'
-                                : 'Working…'),
-                      if (proposal != null)
-                        _LightingReview(
-                            proposal: proposal,
-                            roomName: hub!.roomLabel(room!),
-                            reading: _reading,
-                            apply: enabled ? () => _apply() : null,
-                            skip: enabled
-                                ? () => setState(() {
-                                      _proposal = null;
-                                      _append('Skipped ${proposal.label}.');
-                                    })
-                                : null),
-                      if (_trial != null && proposal == null)
-                        Align(
-                            alignment: Alignment.centerLeft,
-                            child: ActionChip(
-                                avatar: const Icon(Icons.undo_rounded),
-                                label: const Text('Undo preview'),
-                                onPressed:
-                                    enabled ? () => _apply(undo: true) : null)),
-                    ]),
-              ),
-              if (hub != null)
-                AssistantComposer(
-                    controller: _input,
-                    maxLength: 1000,
-                    sendLabel: 'Send message',
-                    hint: proposal != null
-                        ? 'Review the change above'
-                        : 'Message about your lights…',
-                    onSend: enabled && proposal == null ? _send : null),
-            ]),
+      title: 'AI Assistant',
+      body: ListView(padding: const EdgeInsets.all(20), children: [
+        if (!_active)
+          const AssistantNote(
+              'Your account or hub changed. Open a new chat to continue.')
+        else if (_busy)
+          const AssistantWorking(label: 'Connecting to your hub…')
+        else
+          _connectionHelp(),
+      ]),
     );
   }
 }
 
-class _LightingReview extends StatelessWidget {
-  const _LightingReview(
-      {required this.proposal,
-      required this.roomName,
-      required this.reading,
-      this.apply,
-      this.skip});
-  final LightingProposal proposal;
-  final String roomName;
-  final CustomerAction reading;
-  final VoidCallback? apply, skip;
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final brightness = reading['canonical_brightness'],
-        kelvin = reading['canonical_kelvin'];
-    final before = switch (proposal.operation) {
-      'adjust_room_warmth' when kelvin is num =>
-        'Current target ${kelvin.round()} K',
-      'adjust_room_brightness' when brightness is num =>
-        'Current target ${brightness.round()}%',
-      _ => null
-    };
-    return AssistantReviewCard(children: [
-      AssistantReviewHeader(
-          target: roomName,
-          title: proposal.label,
-          operation: proposal.operation,
-          arguments: proposal.arguments),
-      const SizedBox(height: 12),
-      if (before != null) Text(before, style: theme.textTheme.labelMedium),
-      Text(proposal.detail),
-      const SizedBox(height: 12),
-      Wrap(spacing: 8, children: [
-        FilledButton(onPressed: apply, child: const Text('Apply to room')),
-        TextButton(onPressed: skip, child: const Text('Skip')),
-      ]),
-    ]);
-  }
+class _SessionUnavailable {
+  const _SessionUnavailable();
 }

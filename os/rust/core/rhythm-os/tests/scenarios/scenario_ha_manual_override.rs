@@ -633,29 +633,58 @@ fn one_reviewed_light_stays_manual_across_two_changed_periodic_cycles() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn assistant_room_command_excludes_unreviewed_ha_siblings_from_output_and_verification() {
+async fn call(f: &Fixture, id: &str, args: serde_json::Value) -> (u16, serde_json::Value) {
     use axum::{
         body::{to_bytes, Body},
         http::Request,
     };
     use tower::ServiceExt;
-    async fn call(f: &Fixture, id: &str, args: serde_json::Value) -> (u16, serde_json::Value) {
-        let response = rhythm_os::axum_router::api_routes()
-            .with_state(f.state.clone())
-            .oneshot(
-                Request::post(format!("/api/assistant/operations/{id}"))
-                    .header("content-type", "application/json")
-                    .body(Body::from(args.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = response.status().as_u16();
-        let body =
-            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
-        (status, body)
+
+    let response = rhythm_os::axum_router::api_routes()
+        .with_state(f.state.clone())
+        .oneshot(
+            Request::post(format!("/api/assistant/operations/{id}"))
+                .header("content-type", "application/json")
+                .body(Body::from(args.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let body =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+    (status, body)
+}
+
+// The explanation control reads this endpoint locally, with no lighting action.
+pub(super) async fn grade_paused_lamp_diagnosis() {
+    let f = Fixture::new();
+    f.observe(LIGHTS[0], "manual-change", 194, 1);
+    let (status, room) = call(&f, "explain_room_output", json!({"room_id":f.room})).await;
+    assert_eq!(status, 200, "{room}");
+    assert_eq!(room["room_id"], f.room);
+    assert_eq!(room["adaptation_enabled"], true);
+    let lamps = room["light_readback"].as_array().unwrap();
+    for (index, node) in f.nodes.iter().enumerate() {
+        let lamp = lamps.iter().find(|l| l["light_id"] == *node).unwrap();
+        assert_eq!(lamp["control_scope"], "ha_selected");
+        assert_eq!(lamp["adaptation_enabled"], index == 1);
     }
+    assert_eq!(
+        f.spy.call_count(),
+        0,
+        "a diagnosis must not change the lights"
+    );
+    f.tick(14.0 + 11.0 / 3600.0);
+    assert_eq!(f.targets(), vec![LIGHTS[1]], "the sibling keeps adapting");
+    assert_eq!(
+        f.state.lock().unwrap().light_observations[&f.nodes[0]].brightness,
+        Some(76)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assistant_room_command_excludes_unreviewed_ha_siblings_from_output_and_verification() {
     for kind in [HA_HUB_TYPE, HubType::HA] {
         let f = Fixture::with_selection(&LIGHTS[..1], kind);
         let (status, body) = call(

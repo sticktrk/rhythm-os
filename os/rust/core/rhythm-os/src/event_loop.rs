@@ -8634,6 +8634,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reverting_a_motion_target_restores_room_inheritance() {
+        use serde_json::json;
+        let runtime = Arc::new(RecordingRuntime::with_snapshots(vec![
+            room_snapshot_with_flags("kitchen", false, false),
+            room_snapshot_with_flags("hall", false, false),
+        ]));
+        let state = make_state_with_runtime(runtime);
+        let clients = MotionWalkClients::new(&state).await;
+        let hub = only_hub_key(&state);
+        add_canonical_control_source(&state, &hub, "lamp", "hall", DeviceType::Light);
+        let sensor = add_canonical_control_source(
+            &state,
+            &hub,
+            "sensor",
+            "kitchen",
+            DeviceType::Motion,
+        );
+        let call =
+            |route, args| MotionWalkClients::post(&clients.router, route, &clients.resident, args);
+        let plan = call(
+            "/api/assistant/operations/plan_motion_target",
+            json!({"sensor_id":sensor,"room_id":"hall","correlation_id":"link"}),
+        )
+        .await;
+        let receipt = call(
+            "/api/assistant/operations/apply_motion_target",
+            json!({"plan_id":plan["plan_id"],"server_instance_id":plan["server_instance_id"],"confirmed":true}),
+        )
+        .await;
+        assert_eq!(receipt["control_targets"], json!(["hall", "kitchen"]));
+        let inverse = call(
+            "/api/assistant/operations/plan_revert_change",
+            json!({"change_id":receipt["change_id"]}),
+        )
+        .await;
+        let reverted = call(
+            "/api/assistant/operations/apply_device_plan",
+            json!({"plan_id":inverse["plan_id"],"server_instance_id":inverse["server_instance_id"],"confirmed":true}),
+        )
+        .await;
+        assert_eq!(reverted["operation"], "apply_device_plan");
+        assert_eq!(reverted["result"]["control_targets"], json!(["kitchen"]));
+        assert_eq!(reverted["result"]["binding"]["room_ids"], json!([]));
+    }
+
+    #[tokio::test]
     async fn assistant_motion_walk_repair_and_retest_observes_actual_routing_and_individual_reports(
     ) {
         use crate::assistant::motion::call;

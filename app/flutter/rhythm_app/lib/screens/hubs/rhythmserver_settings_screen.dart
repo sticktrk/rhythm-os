@@ -36,7 +36,6 @@ import '../../widgets/beta_badge.dart';
 import '../../widgets/device_detail_sheet.dart';
 import '../../widgets/info_tooltip.dart';
 import '../../widgets/report_bug_flow.dart';
-import 'assistant_chat_screen.dart';
 import 'assistant_access_screen.dart';
 import 'device_pairing_flow.dart';
 import 'device_pairing_scanner_screen.dart';
@@ -516,12 +515,6 @@ class _RhythmServerSettingsScreenState extends State<RhythmServerSettingsScreen>
                         _buildSection(
                           title: 'ASSISTANT',
                           children: [
-                            _buildNavigationCard(
-                              icon: Icons.chat_bubble_outline,
-                              label: 'Guided lighting tools',
-                              onTap: () => AssistantChatScreen.show(context),
-                            ),
-                            const SizedBox(height: 10),
                             _buildNavigationCard(
                               icon: Icons.key_outlined,
                               label: 'Assistant access',

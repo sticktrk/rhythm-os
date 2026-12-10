@@ -40,6 +40,10 @@ const assistantReadOperations = <String>{
   'plan_remove_device',
   'plan_rename_device',
   'plan_rename_room',
+  'plan_revert_change',
+  'plan_room_mode_default_edit',
+  'plan_room_offset',
+  'plan_room_profile_override',
   'plan_room_tuning',
   'plan_scene_edit',
   'plan_scene_preview_commit_edit',
@@ -50,6 +54,7 @@ const assistantReadOperations = <String>{
   'read_activity_upload',
   'read_appliance_update_status',
   'read_automation_settings',
+  'read_change_history',
   'read_device_connections',
   'read_device_review',
   'read_factory_profiles',
@@ -68,6 +73,8 @@ const assistantReadOperations = <String>{
 const assistantHouseholdOperations = <String>{
   'export_lighting_settings',
   'inspect_motion_walk',
+  'plan_revert_change',
+  'read_change_history',
   'read_lighting_history',
   'start_motion_walk',
 };

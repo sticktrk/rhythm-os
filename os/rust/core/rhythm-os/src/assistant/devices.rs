@@ -96,6 +96,65 @@ enum Change {
     Restart,
 }
 
+impl Change {
+    fn projected_after(&self, before: &Value, arguments: &Value) -> Value {
+        match self {
+            Self::CreateRoom(name) => {
+                json!({"name":name,"devices":[],"room_count":before["rooms"].as_u64().unwrap_or(0)+1})
+            }
+            Self::RenameRoom(_, name) | Self::RenameDevice(_, name) => {
+                let mut after = before.clone();
+                after["name"] = json!(name);
+                after
+            }
+            Self::MergeRooms(source, target) => {
+                let members: BTreeSet<_> = [&before["source"], &before["target"]]
+                    .into_iter()
+                    .filter_map(|room| room["devices"].as_array())
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                json!({"removed_room_id":source,"target_room_id":target,"devices":members})
+            }
+            Self::DeleteRoom(id) => {
+                json!({"removed_room_id":id,"detached_device_ids":before["devices"],"native_rooms_to_delete":before["native_rooms_to_delete"]})
+            }
+            Self::UnassignDevice(id) => json!({"device_id":id,"parent_id":null}),
+            Self::PreferEndpoint(id, endpoint) => {
+                json!({"device_id":id,"preferred_endpoint_id":endpoint})
+            }
+            Self::ControlTargets(id, _) => {
+                json!({"source_node_id":id,"effective_targets":before["effective_after_targets"]})
+            }
+            Self::RemoveDevice(id, _) => {
+                json!({"device_id":id,"effect":before["effect"],"removed_endpoint_id":before["selected_endpoint_id"]})
+            }
+            Self::HueAuthority { bridge, sync, .. } => {
+                json!({"bridge_id":bridge_id(bridge),"rooms":arguments["rooms"],"topology_sync_enabled":sync})
+            }
+            Self::HaSelection { after, .. } => json!({"entities":after}),
+            Self::Triage {
+                entry,
+                decision,
+                target,
+            } => json!({"entry_id":entry, "decision":decision,"target":target}),
+            // These operations depend on a discovery, owner action, or external
+            // device response. A count or physical result cannot be predicted.
+            Self::SyncInventory => {
+                json!({"refresh_bridge_ids":before["bridge_ids"],"result":"requires_discovery"})
+            }
+            Self::PairBridge { bridge, .. } | Self::RetryBridge(bridge) => {
+                json!({"bridge_id":bridge_id(bridge),"result":"requires_bridge_response"})
+            }
+            Self::PairNearbyHue => json!({"scope":before["scope"],"result":"requires_pairing"}),
+            Self::Update(_) => {
+                json!({"requested_update":before,"result":"requires_restart_and_version_readback"})
+            }
+            Self::Restart => json!({"result":"requires_reconnection","scope":"hub"}),
+        }
+    }
+}
+
 fn bridge_credentials_revision(s: &AppState, change: &Change) -> Option<String> {
     let key = match change {
         Change::PairBridge { bridge, .. }
@@ -563,7 +622,7 @@ async fn preview(state: &SharedState, id: &str, args: &Value) -> Result<Value> {
     }
     let plan_id = uuid::Uuid::new_v4().to_string();
     let hub = s.server_instance_id.clone();
-    let result = json!({"status":"ready","server_instance_id":hub,"plan_id":plan_id,"operation":"apply_device_plan","change":id,"before":before,"requested":args,"requires_confirmation":true,"expires_in_seconds":300});
+    let result = json!({"status":"ready","server_instance_id":hub,"plan_id":plan_id,"operation":"apply_device_plan","change":id,"before":before,"after":change.projected_after(&before,&args),"requested":args,"requires_confirmation":true,"expires_in_seconds":300});
     let bridge_credentials_revision = bridge_credentials_revision(&s, &change);
     let plans = &mut s.assistant_devices.plans;
     plans.retain(|p| p.created.elapsed() < Duration::from_secs(300));
@@ -579,6 +638,12 @@ async fn preview(state: &SharedState, id: &str, args: &Value) -> Result<Value> {
         bridge_credentials_revision,
     });
     Ok(result)
+}
+
+pub(super) fn control_binding(s: &AppState, id: &str, kind: &NodeControlKind) -> Value {
+    let mut explicit = s.topology.explicit_control_targets(id, kind);
+    explicit.sort_unstable();
+    json!({"physical_room_id":s.topology.device_parent_room_id(id),"room_ids":explicit})
 }
 
 fn control_kind(s: &AppState, id: &str) -> Result<NodeControlKind> {
@@ -758,7 +823,7 @@ fn review(s: &AppState, change: &Change) -> Result<Value> {
                 rooms.clone()
             };
             Ok(
-                json!({"source":source,"kind":kind,"current_targets":s.topology.effective_control_targets(id,&kind),"effective_after_targets":after,"requested_rooms":rooms.iter().map(|id|room(s,id)).collect::<Result<Vec<_>>>()?}),
+                json!({"source":source,"kind":kind,"binding":control_binding(s,id,&kind),"current_targets":s.topology.effective_control_targets(id,&kind),"effective_after_targets":after,"requested_rooms":rooms.iter().map(|id|room(s,id)).collect::<Result<Vec<_>>>()?}),
             )
         }
         Change::Triage {
@@ -1030,7 +1095,7 @@ async fn apply(state: &SharedState, args: &Value) -> Result<Value> {
                 .map_err(map_write)?;
             let actual = s.topology.effective_control_targets(source, &kind);
             verify_readback(json!(actual) == plan.before["effective_after_targets"])?;
-            json!({"device_id":source,"control_targets":actual,"canonical_readback_verified":true})
+            json!({"device_id":source,"control_targets":actual,"binding":control_binding(&s,source,&kind),"canonical_readback_verified":true})
         }
         Change::UnassignDevice(id) => {
             let guard = commands::TopologyAssignmentPrecondition {
@@ -1365,6 +1430,10 @@ mod tests {
             .unwrap();
         assert_eq!(preview["operation"], "apply_device_plan");
         assert_eq!(preview["requested"]["name"], name);
+        assert_eq!(
+            preview["after"],
+            json!({"name":name,"devices":[],"room_count":1})
+        );
         let args = confirm(&preview);
         let mut wrong = args.clone();
         wrong["server_instance_id"] = json!("different-hub");
@@ -1401,6 +1470,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(preview["before"]["name"], name);
+        assert_eq!(preview["after"]["removed_room_id"], room_id);
         assert_eq!(receipt["result"]["room"]["name"], name);
         assert_eq!(receipt["result"]["canonical_readback_verified"], true);
         lock(&state)
@@ -1703,6 +1773,7 @@ mod tests {
             s.canonical_registry.assign_room(&ids[1], Some(&room));
         }
         let leave = call(&state, "plan_unassign_device", args(1)).await.unwrap();
+        assert_eq!(leave["after"], json!({"device_id":ids[1],"parent_id":null}));
         let receipt = call(&state, "apply_device_plan", confirm(&leave))
             .await
             .unwrap();
@@ -1720,6 +1791,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(request["actor"], "ha_administrator");
+        assert!(request.get("plan_id").is_none() && request.get("after").is_none());
         assert!(request.get("plan_id").is_none());
         let owner = call(
             &state,

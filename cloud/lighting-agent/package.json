@@ -6,9 +6,12 @@
     "check": "tsc --noEmit",
     "test": "tsx --test test/*.test.ts",
     "build": "wrangler deploy --dry-run",
-    "pretest": "wrangler deploy --dry-run --outdir .wrangler/test-worker"
+    "pretest": "wrangler deploy --dry-run --outdir .wrangler/test-worker",
+    "eval": "bash eval/run.sh",
+    "deploy": "node --import tsx eval/deploy.ts"
   },
   "dependencies": {
+    "@cfworker/json-schema": "4.1.6",
     "agents": "0.34.0",
     "jpeg-js": "0.4.4",
     "zod": "4.6.7"
