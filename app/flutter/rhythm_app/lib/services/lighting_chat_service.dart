@@ -335,6 +335,8 @@ class LightingChatConnection {
 
   Future<LightingChatHub> open({bool reconnect = false}) async {
     _check();
+    final owned = await _openOwner();
+    if (owned != null) return owned;
     final stored = await _storage.read(key: _key);
     _check();
     final entry = stored ?? await _issue(null);
@@ -348,6 +350,88 @@ class LightingChatConnection {
         throw LightingChatAccessIssue.revoked;
       }
       return _discover(await _issue(stored));
+    }
+  }
+
+  /// The resident applies each reviewed change with a tap, so a phone the hub
+  /// verifies as its owner calls the typed operation route with that owner
+  /// token. Plans stay bound to it and apply without a second approval.
+  /// Returns null when the hub does not confirm an owner or predates the
+  /// operation route; the revocable agent credential remains the fallback.
+  Future<LightingChatHub?> _openOwner() async {
+    final token = ownerToken?.trim();
+    if (token == null || token.isEmpty) return null;
+    try {
+      final status =
+          await RhythmAuthApi(baseUrl: baseUrl, authToken: token).getStatus();
+      _check();
+      if (!status.reportsAuthenticatedRole || !status.hasAuthenticatedOwner) {
+        return null;
+      }
+    } on RhythmApiException catch (error) {
+      // Only a hub response can decide authority. Without one, report it.
+      if (error.statusCode == null) rethrow;
+      return null;
+    }
+    final dio = Dio(BaseOptions(
+      baseUrl: baseUrl.endsWith('/') ? baseUrl : '$baseUrl/',
+      connectTimeout: const Duration(seconds: 8),
+      sendTimeout: const Duration(seconds: 10),
+      receiveTimeout: const Duration(seconds: 12),
+      followRedirects: false,
+      headers: {'Authorization': 'Bearer $token'},
+    ));
+    final api = RhythmServerApi(dio);
+    void close() => dio.close(force: true);
+    try {
+      final contract = await api.getAssistantContract();
+      _check();
+      final tools = <String>{
+        for (final op in contract?.operations ?? <RhythmAssistantOperation>[])
+          if (op.location == 'hub' &&
+              op.invocationPath == '/api/assistant/operations/${op.id}' &&
+              op.tier != RhythmAssistantTier.ownerOnly &&
+              op.tier != RhythmAssistantTier.unknown)
+            op.id
+      };
+      if (contract == null ||
+          !tools.contains('explain_room_output') ||
+          !tools.contains(RhythmAssistantOperationId.getTopologySnapshot)) {
+        close();
+        return null;
+      }
+      Future<CustomerAction> call(String op, CustomerAction args) async {
+        _check();
+        final CustomerAction result;
+        try {
+          result = await api.callAssistantOperation(contract, op, args);
+        } on DioException catch (error) {
+          // MCP reports an operation error as unverified. Keep that meaning
+          // when the hub says the change may have applied.
+          final body = error.response?.data;
+          final detail = body is Map ? body['error'] : null;
+          if (detail is Map && detail['mutation_may_have_applied'] == true) {
+            throw StateError('The hub could not verify this operation.');
+          }
+          rethrow;
+        }
+        _check();
+        return result;
+      }
+
+      final topology = RhythmAssistantTopologySnapshot.fromJson(
+          await call(RhythmAssistantOperationId.getTopologySnapshot, {}));
+      if (topology.serverInstanceId != instance) {
+        throw const FormatException('Incompatible lighting hub');
+      }
+      return LightingChatHub(topology.nodes.where((n) => n.isRoom).toList(),
+          LightingProposal.supported.intersection(tools), call, close,
+          canUndo: tools.contains('undo_room_trial'),
+          catalog: tools,
+          nodes: topology.nodes);
+    } catch (_) {
+      close();
+      rethrow;
     }
   }
 

@@ -88,6 +88,9 @@ dependencies:
   connectivity_plus: ^7.1.1
   image_picker: ^1.2.4
   image: ^4.13.1
+  a2ui_flutter: ^0.6.0
+  a2ui_core: ^0.10.0
+  json_schema_builder: ^0.1.7
 
   material_ui: ^1.13.0
   cupertino_ui: ^1.1.8

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { infer, turnSchema, validateSteps, type Turn } from "../src/planner.ts";
+import { expandSurface, proposeSchema } from "../src/surface.ts";
 
 const room = "r_" + "1".repeat(24),
   sensor = "m_" + "2".repeat(24),
@@ -446,4 +447,186 @@ test("saved settings require a named, offered capability and a bounded edit", ()
   assert.throws(() =>
     validateSteps([step(room, "plan_home_scene_edit", {})], turn),
   );
+});
+
+const tuning = {
+  component: "room_tuning",
+  target: room,
+  setting: "minimum_brightness",
+  value: 40,
+};
+const tuningTurn: Turn = {
+  ...turn,
+  surfaces: true,
+  messages: [{ role: "user", text: "Keep the kitchen brighter after dusk" }],
+};
+
+test("the room tuning expander produces the shared A2UI fixture", () => {
+  const surfaceId = "tuning-11111111-1111-4111-8111-111111111111";
+  const component = {
+    id: "root",
+    component: "RoomTuning",
+    target: "r_0123456789abcdef01234567",
+    setting: "minimum_brightness",
+    suggested: 40,
+    roomName: { "@path": "/household/room_name" },
+    value: { "@path": "/household/value" },
+    current: { "@path": "/household/current" },
+    minimum: { "@path": "/household/minimum" },
+    maximum: { "@path": "/household/maximum" },
+    onReview: { event: { name: "review_room_tuning" } },
+  };
+  const fixture = [
+    {
+      version: "1.0",
+      createSurface: {
+        surfaceId,
+        catalogId: "https://rhythm.lighting/a2ui/catalog/v1.json",
+      },
+    },
+    {
+      version: "1.0",
+      updateComponents: { surfaceId, components: [component] },
+    },
+  ];
+  const intent = {
+    component: "room_tuning" as const,
+    target: "r_0123456789abcdef01234567",
+    setting: "minimum_brightness" as const,
+  };
+  const uuid = "11111111-1111-4111-8111-111111111111";
+  assert.deepEqual(expandSurface({ ...intent, value: 40 }, uuid), fixture);
+  const { suggested, ...unsuggested } = component;
+  assert.equal(suggested, 40);
+  assert.deepEqual(expandSurface({ ...intent, value: null }, uuid), [
+    fixture[0],
+    { version: "1.0", updateComponents: { surfaceId, components: [unsuggested] } },
+  ]);
+  assert.doesNotMatch(
+    JSON.stringify(expandSurface({ ...intent, value: 40 }, uuid)),
+    /updateDataModel|dataModel/,
+  );
+});
+
+test("a room tuning surface replaces steps only when the phone supports surfaces", async () => {
+  let systemText = "";
+  const answer = (response: unknown) =>
+    modelReply(response, ({ input }) => {
+      systemText = String(input[0].content);
+    });
+  const reply = { text: "Adjust the evening level.", steps: [], surface: tuning };
+  assert.deepEqual(await plan(answer(reply), tuningTurn), {
+    ...reply,
+    steps: [],
+  });
+  assert.match(systemText, /room tuning control/);
+  assert.match(systemText, /Never combine a surface with steps/);
+  const width = { ...tuning, setting: "evening_brightness_width", value: 0.2 };
+  for (const surface of [
+    { ...tuning, value: null },
+    { ...tuning, value: 1 },
+    { ...tuning, value: 100 },
+    width,
+    { ...width, value: 2 },
+    { ...width, value: 1.35 },
+  ])
+    assert.deepEqual(
+      (await plan(answer({ text: "", steps: [], surface }), tuningTurn))
+        .surface,
+      surface,
+    );
+  // No surface is fine, and null means none.
+  assert.deepEqual(
+    await plan(answer({ text: "Advice", steps: [], surface: null }), tuningTurn),
+    { text: "Advice", steps: [] },
+  );
+
+  const other = "r_" + "9".repeat(24);
+  const dim = step(room, "adjust_room_brightness", { delta_percent: -10 });
+  const offered = {
+    ...tuningTurn,
+    targets: [{ ref: room, tools: ["adjust_room_brightness"], included: true }],
+  };
+  for (const invalid of [
+    { ...tuning, target: other },
+    { ...tuning, target: sensor },
+    { ...tuning, value: 0 },
+    { ...tuning, value: 101 },
+    { ...tuning, value: 40.5 },
+    { ...tuning, value: "40" },
+    { ...width, value: 0.1 },
+    { ...width, value: 2.5 },
+    { ...tuning, setting: "maximum_brightness" },
+    { ...tuning, component: "scene" },
+    { ...tuning, room_name: "Kitchen" },
+    [tuning, tuning],
+  ])
+    await assert.rejects(
+      plan(answer({ text: "", steps: [], surface: invalid }), offered),
+      /invalid_surface/,
+    );
+  await assert.rejects(
+    plan(answer({ text: "", steps: [dim], surface: tuning }), offered),
+    /invalid_surface/,
+  );
+  await assert.rejects(
+    plan(
+      answer({ text: "", steps: [], surface: tuning }),
+      { ...tuningTurn, targets: [{ ref: room, tools: [], included: false }] },
+    ),
+    /invalid_surface/,
+  );
+
+  // Without the capability the prompt and decision are exactly as before.
+  const prompts: string[] = [];
+  for (const candidate of [turn, { ...turn, surfaces: false }]) {
+    const decision = await plan(
+      answer({ text: "Advice", steps: [], surface: tuning }),
+      { ...candidate, messages: tuningTurn.messages },
+    );
+    assert.deepEqual(decision, { text: "Advice", steps: [] });
+    assert.doesNotMatch(systemText, /surface|room tuning/);
+    prompts.push(systemText);
+  }
+  assert.equal(prompts[0], prompts[1]);
+  await plan(answer({ text: "Advice", steps: [] }), tuningTurn);
+  assert.equal(systemText.startsWith(prompts[0].split(" Tool definitions:")[0]), true);
+});
+
+test("room tuning is a phone-built proposal and never a model step", async () => {
+  const tune = step(room, "plan_room_tuning", {
+    setting: "minimum_brightness",
+    value: 40,
+  });
+  const offered = {
+    ...tuningTurn,
+    targets: [{ ref: room, tools: ["plan_room_tuning"], included: true }],
+  };
+  assert.throws(() => validateSteps([tune], offered), /invalid_procedure/);
+  await assert.rejects(
+    plan(modelReply({ text: "Review", steps: [tune] }), offered),
+    /invalid_procedure/,
+  );
+  const id = crypto.randomUUID();
+  assert.deepEqual(proposeSchema.parse({ id, step: tune }), { id, step: tune });
+  for (const args of [
+    { setting: "evening_brightness_width", value: 0.2 },
+    { setting: "evening_brightness_width", value: 2 },
+    { setting: "minimum_brightness", value: 1 },
+  ])
+    assert.ok(proposeSchema.safeParse({ id, step: { ...tune, arguments: args } }).success);
+  for (const body of [
+    { id: "turn-1", step: tune },
+    { id, step: { ...tune, operation: "adjust_room_brightness" } },
+    { id, step: { ...tune, target: scene } },
+    { id, step: { ...tune, arguments: { ...tune.arguments, value: null } } },
+    { id, step: { ...tune, arguments: { ...tune.arguments, value: 40.5 } } },
+    { id, step: { ...tune, arguments: { ...tune.arguments, value: 0 } } },
+    { id, step: { ...tune, arguments: { setting: "evening_brightness_width", value: 3 } } },
+    { id, step: { ...tune, arguments: { ...tune.arguments, room: "Kitchen" } } },
+    { id, step: { ...tune, status: "review" } },
+    { id, step: tune, text: "hello" },
+    { id, steps: [tune] },
+  ])
+    assert.equal(proposeSchema.safeParse(body).success, false);
 });

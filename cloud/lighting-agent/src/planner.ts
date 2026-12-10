@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { lightingTools } from "../../../tools/app/supabase/functions/customer-assistant/lighting_tools.ts";
 import { lightingModelSettings } from "../../../tools/app/supabase/functions/_shared/lighting_model.ts";
+import { surfaceSchema, surfaceSystem, type Surface } from "./surface.ts";
 
 export class Failure extends Error {
   constructor(
@@ -82,6 +83,7 @@ export const turnSchema = z.strictObject({
     .max(48),
   selected: ref.nullable().optional(),
   room_lookup: z.boolean().optional(),
+  surfaces: z.boolean().optional(),
   sole_room: z.boolean().optional(),
   motion: z
     .strictObject({
@@ -308,7 +310,12 @@ export async function infer(
   turn: Turn,
   photo?: string,
   request: typeof fetch = fetch,
-): Promise<{ text: string; steps: Step[]; room_query?: string }> {
+): Promise<{
+  text: string;
+  steps: Step[];
+  room_query?: string;
+  surface?: Surface;
+}> {
   const last = turn.messages.at(-1)!;
   if (last.role !== "user" || (!last.text.trim() && !photo))
     throw new Failure(400, "message_required");
@@ -376,6 +383,7 @@ export async function infer(
       (groundedRoom
         ? " The phone matched the room for this request to selected. Address the outstanding request using its offered operations and reading."
         : "") +
+      (turn.surfaces === true ? " " + surfaceSystem : "") +
       " Tool definitions: " +
       JSON.stringify({ ...lightingTools, ...procedures }) +
       " Current assets, available operations and projected readings: " +
@@ -392,7 +400,9 @@ export async function infer(
     request,
   );
   const replyText = z.string().max(1600);
-  let text: string, proposed: unknown[];
+  let text: string,
+    proposed: unknown[],
+    surface: Surface | undefined;
   if (draft) {
     const result = z
       .strictObject({ text: replyText, palette: paletteSchema.nullable() })
@@ -413,8 +423,23 @@ export async function infer(
         text: replyText,
         steps: z.array(z.unknown()).max(8),
         room_query: z.string().max(80).trim().optional(),
+        surface: z.unknown().optional(),
       })
       .parse(response);
+    if (turn.surfaces === true && result.surface != null) {
+      // A surface replaces steps and must address one included room.
+      const parsed = surfaceSchema.safeParse(result.surface);
+      if (
+        !parsed.success ||
+        result.steps.length ||
+        result.room_query !== undefined ||
+        !modelTurn.targets.some(
+          (t) => t.ref === parsed.data.target && t.included === true,
+        )
+      )
+        throw new Failure(502, "invalid_surface");
+      surface = parsed.data;
+    }
     if (result.room_query !== undefined) {
       if (result.steps.length) throw new Failure(502, "invalid_room_lookup");
       if (lookup)
@@ -424,6 +449,8 @@ export async function infer(
     proposed = result.steps;
   }
   const steps = last.text.trim() ? validateSteps(proposed, modelTurn) : [];
-  if (!steps.length && !text.trim()) throw new Failure(502, "empty_reply");
-  return { text, steps };
+  if (!last.text.trim()) surface = undefined;
+  if (!steps.length && !surface && !text.trim())
+    throw new Failure(502, "empty_reply");
+  return surface ? { text, steps, surface } : { text, steps };
 }
