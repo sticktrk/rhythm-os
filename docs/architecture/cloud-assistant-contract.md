@@ -11,9 +11,9 @@ reaches a hub through its active support grant.
 | Resident app after hub selection | Selected local or authorized remote hub connection | The app's enrolled device credential. The account service never needs this credential. |
 
 MCP clients use Streamable HTTP, list the tools, and read the contract resource
-advertised by the service. In the resident app, use Settings → Rhythm assistant.
-Select an accessible home and hub to continue the conversation on that same
-physical installation. Open the selected hub's assistant in the staff console
+advertised by the service. The resident app has no account chat: AI Assistant
+works on the selected hub, and Settings holds member removal and support-access
+revocation. Open the selected hub's assistant in the staff console
 for grant-backed diagnostics and hub operations. A missing grant, unsupported
 older hub, or unavailable connection is reported at the step that needs it.
 
@@ -83,13 +83,20 @@ design and optional photo interpretation.
 
 When the Worker advertises `full_configuration`, the phone shares the names
 and lighting documents relevant to the resident’s request by default. Residents
-can disable sharing in the conversation. Once the phone resolves the scope,
-the model can request specific profile, schedule, scene, room, or device
-readings. The phone replaces identifiers with session references and includes
-only supported lighting fields. Model calls disable response storage. Durable
+can disable sharing in the conversation. The phone enforces that choice by
+leaving names and documents out of its requests. The Worker checks what it
+receives and keeps no sharing preference of its own. With sharing on, the
+display names of the targets in scope go with each model call. A lighting
+document goes only after the model asks to read that target. Once the phone
+resolves the scope, the model can request specific profile, schedule, scene,
+room, or device readings. The phone replaces identifiers with session references and includes
+only supported lighting fields. The Worker checks field names and identifier
+shapes. It passes the text inside an allowed field, such as a scene description,
+as written. Model calls disable response storage. Durable
 progress retains reviewed plan arguments for recovery, which can include a
 name needed for the change. Operational metrics and durable progress omit
-the read documents, name lists and conversation text.
+the read documents, name lists and conversation text. When the engine cannot
+express a request, the Worker records its category from a fixed list.
 
 Older Worker clients send their supported coarse room readings and capabilities.
 An earlier client that offers projected setting reads can send those values
