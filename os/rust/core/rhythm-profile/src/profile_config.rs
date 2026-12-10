@@ -194,10 +194,14 @@ impl LightProfileConfig {
         {
             return Err("Brightness bounds must be ordered percentages from 1 to 100.");
         }
+        // Zero bounds mean brightness-only output. The Low Glow editor saves a
+        // constant level this way when the resident sets brightness but no color.
         let no_kelvin = self.min_color_temp == 0
             && self.max_color_temp == 0
-            && (matches!(self.curve, LightCurveShape::InheritActive)
-                || self.curve.is_direct_color());
+            && (matches!(
+                self.curve,
+                LightCurveShape::InheritActive | LightCurveShape::Constant { .. }
+            ) || self.curve.is_direct_color());
         if !no_kelvin
             && (!(500..=25000).contains(&self.min_color_temp)
                 || !(self.min_color_temp..=25000).contains(&self.max_color_temp))
@@ -392,6 +396,38 @@ mod tests {
             motion_timeout_secs: TimerSetting::Auto,
             rhythm_interval_secs: TimerSetting::Auto,
         }
+    }
+
+    #[test]
+    fn brightness_only_constant_profile_is_valid() {
+        // The shape the app saves for a custom Low Glow brightness.
+        let glow = LightProfileConfig {
+            curve: LightCurveShape::Constant {
+                brightness: 1.0,
+                color_temp: 0.0,
+                direct_color: None,
+            },
+            min_brightness: 15,
+            max_brightness: 15,
+            min_color_temp: 0,
+            max_color_temp: 0,
+            ..test_config()
+        };
+        assert_eq!(glow.validate(), Ok(()));
+
+        // A curve that follows the day still needs real Kelvin bounds.
+        let adaptive = LightProfileConfig {
+            min_color_temp: 0,
+            max_color_temp: 0,
+            ..test_config()
+        };
+        assert!(adaptive.validate().is_err());
+        let reversed = LightProfileConfig {
+            min_color_temp: 4000,
+            max_color_temp: 2000,
+            ..glow
+        };
+        assert!(reversed.validate().is_err());
     }
 
     #[test]

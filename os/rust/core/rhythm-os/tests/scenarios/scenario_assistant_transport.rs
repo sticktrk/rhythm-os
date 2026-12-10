@@ -605,6 +605,94 @@ async fn unattended_room_tuning_applies_and_hub_restart_always_waits_for_the_own
     assert_eq!(pending["status"], "awaiting_owner_approval");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reverting_an_owner_approved_change_also_waits_for_the_owner() {
+    let (rooms, devices) = harness::rooms_with_lights(&[("kitchen", "Kitchen")]);
+    let h = harness::TestHarness::new_at(17., 170).with_discovery(rooms, devices);
+    h.sync();
+    let (r, owner) = router_for(h.state.clone());
+    let issued = agent(&r, &owner, true).await;
+    let token = issued["token"].as_str().unwrap();
+    let mut edited = serde_json::to_value(h.config_for("rhythm")).unwrap();
+    edited["min_brightness"] = json!(32);
+    let plan = preview(
+        &r,
+        &owner,
+        "plan_profile_edit",
+        json!({"profile_id":"rhythm","profile":edited}),
+    )
+    .await;
+    let (status, receipt) = operation(&r, &owner, "apply_profile_edit", confirmed(&plan)).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    let plan = preview(
+        &r,
+        &owner,
+        "plan_profile_reset",
+        json!({"profile_id":"rhythm"}),
+    )
+    .await;
+    let (status, reset) = operation(&r, &owner, "apply_profile_reset", confirmed(&plan)).await;
+    assert_eq!(status, StatusCode::OK, "{reset}");
+    assert_ne!(h.config_for("rhythm").min_brightness, 32);
+    let change = json!({"change_id":reset["change_id"]});
+    let undo = preview(&r, token, "plan_revert_change", change.clone()).await;
+    let (status, pending) = operation(&r, token, "apply_profile_edit", confirmed(&undo)).await;
+    assert_eq!(status, StatusCode::OK, "{pending}");
+    assert_eq!(pending["status"], "awaiting_owner_approval");
+    assert_ne!(h.config_for("rhythm").min_brightness, 32);
+    let undo = preview(&r, &owner, "plan_revert_change", change).await;
+    let (status, restored) = operation(&r, &owner, "apply_profile_edit", confirmed(&undo)).await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(h.config_for("rhythm").min_brightness, 32);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_burst_of_room_previews_never_evicts_a_plan_awaiting_the_owner() {
+    let (rooms, devices) = harness::rooms_with_lights(&[("kitchen", "Kitchen")]);
+    let h = harness::TestHarness::new_at(17., 170).with_discovery(rooms, devices);
+    h.sync();
+    let kitchen = h.resolve("kitchen");
+    let (r, owner) = router_for(h.state.clone());
+    let issued = agent(&r, &owner, false).await;
+    let token = issued["token"].as_str().unwrap();
+    let tuning = json!({"room_id":kitchen,"setting":"minimum_brightness","value":40});
+    let held = preview(&r, token, "plan_room_tuning", tuning.clone()).await;
+    let (_, pending) = operation(&r, token, "apply_room_tuning", confirmed(&held)).await;
+    assert_eq!(pending["status"], "awaiting_owner_approval");
+    for offset in 1..=20 {
+        preview(
+            &r,
+            &owner,
+            "plan_room_offset",
+            json!({"room_id":kitchen,"offset_minutes":offset}),
+        )
+        .await;
+    }
+    let path = format!(
+        "/api/assistant/approvals/{}",
+        held["plan_id"].as_str().unwrap()
+    );
+    let (status, receipt) = request(
+        &r,
+        Method::POST,
+        &path,
+        Some(&owner),
+        json!({"decision":"approve"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["status"], "applied");
+    // When every slot is held for the owner, a new review is refused instead.
+    let tuning = json!({"room_id":kitchen,"setting":"minimum_brightness","value":41});
+    for _ in 0..16 {
+        let held = preview(&r, token, "plan_room_tuning", tuning.clone()).await;
+        let (_, pending) = operation(&r, token, "apply_room_tuning", confirmed(&held)).await;
+        assert_eq!(pending["status"], "awaiting_owner_approval");
+    }
+    let (status, refused) = operation(&r, token, "plan_room_tuning", tuning).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+}
+
 #[test]
 fn lifecycle_and_control_boundary_reviews_require_owner_approval() {
     for id in [

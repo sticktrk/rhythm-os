@@ -98,10 +98,11 @@ async fn execute(
         return approvals::apply(state, &caller, op, args).await;
     }
     let planned_at = current_epoch_ms();
-    let (op, mut result) = if name == "plan_revert_change" {
+    let (op, mut result, owner_approval) = if name == "plan_revert_change" {
         history::revert(state.clone(), &args["change_id"]).await?
     } else {
-        (op, dispatch(state.clone(), op, args).await?)
+        let result = dispatch(state.clone(), op, args).await?;
+        (op, result, op.requires_owner_approval)
     };
     if op.tier == OperationTier::Read && result["plan_id"].is_string() {
         let target = match op.id.as_str() {
@@ -133,7 +134,15 @@ async fn execute(
             }
             result["operation"] = json!(apply.id);
             result["apply_arguments"] = Value::Object(arguments);
-            approvals::register(&state, caller, op, apply, &mut result, planned_at)?;
+            approvals::register(
+                &state,
+                caller,
+                op,
+                apply,
+                owner_approval,
+                &mut result,
+                planned_at,
+            )?;
         }
     }
     Ok(result)

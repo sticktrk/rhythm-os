@@ -22,11 +22,17 @@ pub struct Change {
     operation: String,
     applied_at_epoch_ms: u64,
     status: String,
+    #[serde(default)]
     room_id: Option<String>,
     // Retain the reviewed baseline even for actions with physical side effects
     // that an inverse configuration edit cannot restore.
+    #[serde(default)]
     before: Value,
+    #[serde(default)]
     inverse: Option<Inverse>,
+    // Reverting a change is never easier than making it.
+    #[serde(default)]
+    owner_approval: bool,
 }
 
 fn storage_error() -> LightAssistantError {
@@ -65,6 +71,7 @@ pub(super) fn begin(
     id: &str,
     origin: &str,
     preview: &Value,
+    owner_approval: bool,
 ) -> Result<(), LightAssistantError> {
     let mut entries = history(app)?.to_vec();
     if entries.len() >= LIMIT {
@@ -96,8 +103,9 @@ pub(super) fn begin(
             .get("before")
             .or_else(|| preview.pointer("/review/before"))
             .or_else(|| preview.get("before_shared_lighting"))
-            .or_else(|| preview.get("before_offset_minutes"))
+            // Room override and tuning reviews also report the unchanged offset.
             .or_else(|| preview.get("before_override"))
+            .or_else(|| preview.get("before_offset_minutes"))
             .or_else(|| preview.get("binding"))
             .or_else(|| preview.get("before_profile"))
             .or_else(|| preview.get("before_targets"))
@@ -105,6 +113,7 @@ pub(super) fn begin(
             .cloned()
             .unwrap_or_default(),
         inverse: None,
+        owner_approval,
     });
     save(app, entries)
 }
@@ -381,23 +390,31 @@ pub(super) fn list(app: &mut AppState) -> Result<Value, LightAssistantError> {
     )
 }
 
+/// Returns the inverse plan operation, its preview, and whether applying it
+/// needs owner approval because the original change did.
 pub(super) async fn revert(
     state: SharedState,
     id: &Value,
-) -> Result<(&'static LightAssistantOperationDto, Value), LightAssistantError> {
+) -> Result<(&'static LightAssistantOperationDto, Value, bool), LightAssistantError> {
     let stale = || {
         LightAssistantError::conflict(
             "change_not_reversible",
             "The change cannot be reverted from the current configuration.",
         )
     };
-    let inverse = {
+    let (inverse, owner_approval) = {
         let mut app = state.lock().map_err(|_| storage_error())?;
         let installation = app.server_instance_id.clone();
         history(&mut app)?
             .iter()
             .find(|e| e.installation == installation && id == e.change_id.as_str())
-            .and_then(|e| e.inverse.clone())
+            .and_then(|e| {
+                let owner = e.owner_approval
+                    || operation_registry()
+                        .iter()
+                        .any(|op| op.id == e.operation && op.requires_owner_approval);
+                Some((e.inverse.clone()?, owner))
+            })
             .ok_or_else(stale)?
     };
     let op = operation_registry()
@@ -429,5 +446,33 @@ pub(super) async fn revert(
         return Err(stale());
     }
     preview["reverts_change_id"] = id.clone();
-    Ok((op, preview))
+    Ok((op, preview, owner_approval || op.requires_owner_approval))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_override_journal_records_the_override_baseline() {
+        let mut app = AppState::default();
+        let preview = json!({"room_id":"kitchen","before_offset_minutes":0.0,
+            "before_override":{"min_brightness":12}});
+        begin(&mut app, "c1", "plan_room_tuning", &preview, false).unwrap();
+        let offset = json!({"room_id":"kitchen","before_offset_minutes":-30.0});
+        begin(&mut app, "c2", "plan_room_offset", &offset, false).unwrap();
+        let entries = history(&mut app).unwrap();
+        assert_eq!(entries[0].before, json!({"min_brightness":12}));
+        assert_eq!(entries[1].before, json!(-30.0));
+    }
+
+    #[test]
+    fn older_journal_entries_without_optional_fields_still_load() {
+        let entries: Vec<Change> = serde_json::from_value(json!([{"change_id":"c1",
+            "installation":"hub","operation":"plan_room_offset",
+            "applied_at_epoch_ms":1,"status":"applied"}]))
+        .unwrap();
+        assert!(entries[0].before.is_null() && entries[0].inverse.is_none());
+        assert!(!entries[0].owner_approval);
+    }
 }

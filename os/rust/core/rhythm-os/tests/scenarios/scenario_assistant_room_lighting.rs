@@ -1758,3 +1758,98 @@ async fn undo_after_history_reload_restores_the_previous_scene_definition() {
     assert!(!h.state.lock().unwrap().scenes.contains_key(id));
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approved_offset_and_room_override_move_the_lights_without_waiting_for_a_tick() {
+    use rhythm_os::server_event::ServerEvent;
+    use rhythm_os::state::{RoomModeTransition, WorkItem};
+    use std::time::{Duration, Instant};
+    let (h, kitchen, _) = installation();
+    let apply = |p: &Value| json!({"plan_id":p["plan_id"],"confirmed":true});
+    for (plan_id, apply_id, args) in [
+        (
+            "plan_room_offset",
+            "apply_room_offset",
+            json!({"room_id":kitchen,"offset_minutes":-45}),
+        ),
+        (
+            "plan_room_tuning",
+            "apply_room_tuning",
+            json!({"room_id":kitchen,"setting":"minimum_brightness","value":39}),
+        ),
+    ] {
+        let (status, plan) = operation(&h, plan_id, args).await;
+        assert_eq!(status, 200, "{plan}");
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let (event_tx, mut events) = tokio::sync::broadcast::channel(32);
+        {
+            let mut s = h.state.lock().unwrap();
+            s.work_tx = Some(tx);
+            s.event_tx = Some(event_tx);
+            s.room_mode_transitions.insert(
+                kitchen.clone(),
+                RoomModeTransition {
+                    ends_at: Instant::now() + Duration::from_secs(30),
+                    periodic_resume_at: Instant::now() + Duration::from_secs(60),
+                },
+            );
+        }
+        let (status, receipt) = operation(&h, apply_id, apply(&plan)).await;
+        assert_eq!(status, 200, "{apply_id}: {receipt}");
+        match rx.try_recv() {
+            Ok(WorkItem::PeriodicNodeTick { node_id, .. }) => assert_eq!(node_id, kitchen),
+            _ => panic!("{apply_id} must queue an immediate tick for the room"),
+        }
+        assert!(
+            !h.state
+                .lock()
+                .unwrap()
+                .room_mode_transitions
+                .contains_key(&kitchen),
+            "{apply_id} must end the room's running mode transition"
+        );
+        let mut published = false;
+        while let Ok(event) = events.try_recv() {
+            if let ServerEvent::NodeState { nodes } = event {
+                published |= nodes.iter().any(|n| n.id == kitchen);
+            }
+        }
+        assert!(published, "{apply_id} must publish the room's node state");
+        h.state.lock().unwrap().work_tx = None;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_change_history_is_set_aside_without_blocking_changes() {
+    use rhythm_os::storage::{FileStorage, Storage};
+    let (h, kitchen, _) = installation();
+    let data = tempfile::tempdir().unwrap();
+    let journal = data.path().join("assistant-changes.json");
+    let corrupt = data.path().join("assistant-changes.json.corrupt");
+    std::fs::write(&journal, b"[{\"change_id\":").unwrap();
+    let storage = std::sync::Arc::new(FileStorage::new(data.path().to_str().unwrap()).unwrap());
+    h.state.lock().unwrap().storage = Some(storage.clone());
+    let (status, history) = operation(&h, "read_change_history", json!({})).await;
+    assert_eq!(status, 200, "{history}");
+    assert_eq!(history["changes"], json!([]));
+    assert_eq!(std::fs::read(&corrupt).unwrap(), b"[{\"change_id\":");
+    let (_, plan) = operation(
+        &h,
+        "plan_room_tuning",
+        json!({"room_id":kitchen,"setting":"minimum_brightness","value":39}),
+    )
+    .await;
+    let (status, saved) = operation(
+        &h,
+        "apply_room_tuning",
+        json!({"plan_id":plan["plan_id"],"confirmed":true}),
+    )
+    .await;
+    assert_eq!(status, 200, "{saved}");
+    h.state.lock().unwrap().assistant_change_history = None;
+    let (_, history) = operation(&h, "read_change_history", json!({})).await;
+    assert_eq!(history["changes"][0]["change_id"], saved["change_id"]);
+    assert!(journal.exists() && corrupt.exists());
+    storage.clear_factory_reset_state().unwrap();
+    assert!(!journal.exists() && !corrupt.exists());
+}

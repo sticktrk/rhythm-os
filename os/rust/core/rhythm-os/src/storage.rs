@@ -1450,7 +1450,21 @@ fn validate_integration_backup_path(path: &str) -> Result<std::path::PathBuf> {
 impl Storage for FileStorage {
     fn load_assistant_changes(&self) -> Result<Vec<crate::assistant::history::Change>> {
         match std::fs::read(self.file_path("assistant-changes.json")) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(entries) => Ok(entries),
+                // Losing undo history must not disable the assistant. Keep
+                // only the latest unreadable journal for diagnosis.
+                Err(e) => {
+                    warn!(target: "sys", "Starting an empty assistant change history: {e}");
+                    if let Err(e) = std::fs::rename(
+                        self.file_path("assistant-changes.json"),
+                        self.file_path("assistant-changes.json.corrupt"),
+                    ) {
+                        warn!(target: "sys", "Could not move the unreadable history aside: {e}");
+                    }
+                    Ok(Vec::new())
+                }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(e.into()),
         }
@@ -2459,6 +2473,7 @@ impl Storage for FileStorage {
             "rooms.json",
             "assistant-changes.json",
             "assistant-changes.json.tmp",
+            "assistant-changes.json.corrupt",
             "light-trial-recovery.json",
             "light-trial-recovery.json.tmp",
             "managed-ha-lights.json",

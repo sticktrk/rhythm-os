@@ -1411,7 +1411,19 @@ fn plan(
     };
     app.assistant_light_plans.retain(|p| p.expires_ms > now);
     if app.assistant_light_plans.len() >= 16 {
-        app.assistant_light_plans.pop_front();
+        // A room may hold several proposals at once. Never evict one that
+        // awaits the owner's decision or is being applied.
+        let oldest = app
+            .assistant_light_plans
+            .iter()
+            .position(|p| !super::approvals::is_pending(&app, &p.id))
+            .ok_or_else(|| {
+                Error::conflict(
+                    "review_capacity",
+                    "Complete an existing review or wait for it to expire.",
+                )
+            })?;
+        app.assistant_light_plans.remove(oldest);
     }
     app.assistant_light_plans.push_back(proposal);
     Ok(preview)
@@ -1526,6 +1538,15 @@ fn apply(state: &SharedState, id: &str, args: &Value) -> Result<Value> {
         || persistence.get() == crate::storage::AbsorbPersistence::DurabilityUnknown
     {
         return Err(uncertain());
+    }
+    if !matches!(&plan.edit, ReviewedLightEdit::Absorb { .. }) {
+        // A kept offset or room override moves the lights now, as the app's
+        // own editors do, instead of waiting for the next periodic tick.
+        if let Err(error) =
+            commands::dispatch_reviewed_room_adaptive_edit(state, &ctx.runtime, &plan.room_id)
+        {
+            log::warn!(target: "assistant", "reviewed room edit dispatch for '{}' deferred to the next tick: {error}", plan.room_id);
+        }
     }
     let mut record = crate::activity::LightActivityRecord::app(&plan.room_id, id);
     record.correlation_id = Some(plan.id.clone());

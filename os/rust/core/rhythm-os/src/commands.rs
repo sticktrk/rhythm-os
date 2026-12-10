@@ -16721,6 +16721,25 @@ pub fn do_set_node_time_offset_with_spacing(
     })
 }
 
+/// Give a reviewed adaptive room edit, already committed to the engine, the
+/// immediate effects of `do_set_node_time_offset`: end any running room mode
+/// transition, move the lights now and publish the new node state.
+pub(crate) fn dispatch_reviewed_room_adaptive_edit(
+    state: &SharedState,
+    runtime: &Arc<dyn RuntimeHandle>,
+    node_id: &str,
+) -> Result<usize> {
+    clear_room_mode_transition(state, node_id);
+    let queued = enqueue_time_offset_preview_ticks(
+        state,
+        runtime,
+        node_id,
+        default_http_batch_dispatch_spacing(),
+    );
+    emit_node_state_event_after_apply(state, runtime, node_id);
+    queued
+}
+
 pub fn do_set_node_time_offsets_batch_with_spacing(
     state: &SharedState,
     updates: &[(String, f32)],
