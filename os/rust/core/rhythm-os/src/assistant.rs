@@ -17,6 +17,8 @@ pub(crate) mod approvals;
 pub(crate) mod attention;
 pub(crate) mod automation;
 pub mod devices;
+pub mod guidance;
+pub mod history;
 mod information;
 pub(crate) mod lighting;
 pub(crate) mod motion;
@@ -72,6 +74,7 @@ pub struct LightAssistantContractDto {
     pub server_version: String,
     pub topology_snapshot_path: String,
     pub operations: Vec<LightAssistantOperationDto>,
+    pub guidance_topics: &'static [guidance::Topic],
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -81,6 +84,7 @@ pub struct LightAssistantOperationDto {
     pub tier: OperationTier,
     pub requires_owner_approval: bool,
     pub observes_household: bool,
+    pub guidance_topics: Vec<&'static str>,
     pub invocation_path: String,
     pub location: &'static str,
     pub id: String,
@@ -135,6 +139,8 @@ pub struct LightAssistantMovePlanDto {
     pub from_room: Option<LightAssistantNodeRefDto>,
     pub to_room: LightAssistantNodeRefDto,
     pub resulting_placement: String,
+    pub before: Value,
+    pub after: Value,
     pub requires_confirmation: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -380,9 +386,12 @@ fn operation(
             "start_motion_walk"
                 | "inspect_motion_walk"
                 | "read_lighting_history"
+                | "read_change_history"
+                | "plan_revert_change"
                 | "export_lighting_settings"
         ),
         tier,
+        guidance_topics: Vec::new(),
         invocation_path: path.clone(),
         location: "hub",
         id: id.into(),
@@ -408,7 +417,7 @@ pub fn operation_registry() -> &'static [LightAssistantOperationDto] {
 fn build_registry() -> Vec<LightAssistantOperationDto> {
     let mut entries = vec![
         LightAssistantOperationDto {
-            handler: Handler::Legacy, requires_owner_approval: false, observes_household: false, location: "hub", tier: OperationTier::Read,
+            guidance_topics: Vec::new(), handler: Handler::Legacy, requires_owner_approval: false, observes_household: false, location: "hub", tier: OperationTier::Read,
             invocation_path: format!("/api/assistant/operations/{OP_GET_TOPOLOGY_SNAPSHOT}"),
             id: OP_GET_TOPOLOGY_SNAPSHOT.to_string(),
             description: "Read the current public room, device, and control topology from the connected Rhythm appliance".to_string(),
@@ -434,7 +443,7 @@ fn build_registry() -> Vec<LightAssistantOperationDto> {
             ),
         },
         LightAssistantOperationDto {
-            handler: Handler::Legacy, requires_owner_approval: false, observes_household: false, location: "hub", tier: OperationTier::TemporaryLightOutput,
+            guidance_topics: Vec::new(), handler: Handler::Legacy, requires_owner_approval: false, observes_household: false, location: "hub", tier: OperationTier::TemporaryLightOutput,
             invocation_path: format!("/api/assistant/operations/{OP_IDENTIFY_DEVICE}"),
             id: OP_IDENTIFY_DEVICE.to_string(),
             description: "Briefly flash one canonical light so the user can confirm which physical device is being discussed".to_string(),
@@ -452,7 +461,7 @@ fn build_registry() -> Vec<LightAssistantOperationDto> {
             result_schema: object_schema(&["server_acknowledged", "physical_verification"], json!({"server_acknowledged":{"type":"boolean"},"physical_verification":{"const":"ask_resident"}})),
         },
         LightAssistantOperationDto {
-            handler: Handler::Legacy, requires_owner_approval: false, observes_household: false, location: "hub", tier: OperationTier::Read,
+            guidance_topics: Vec::new(), handler: Handler::Legacy, requires_owner_approval: false, observes_household: false, location: "hub", tier: OperationTier::Read,
             invocation_path: format!("/api/assistant/operations/{OP_PLAN_MOVE_DEVICE_ROOM}"),
             id: OP_PLAN_MOVE_DEVICE_ROOM.to_string(),
             description: "Prepare a non-mutating reviewed plan to move one canonical device into a Rhythm room".to_string(),
@@ -486,13 +495,14 @@ fn build_registry() -> Vec<LightAssistantOperationDto> {
                     "from_room": {"anyOf": [node_ref_schema(), {"type": "null"}]},
                     "to_room": node_ref_schema(),
                     "resulting_placement": {"const": MOVE_PLACEMENT},
+                    "before":{"type":"object"}, "after":{"type":"object"},
                     "requires_confirmation": {"const": true},
                     "warnings": {"type": "array", "items": {"type": "string"}},
                 }),
             ),
         },
         LightAssistantOperationDto {
-            handler: Handler::Legacy, requires_owner_approval: false, observes_household: false, location: "hub", tier: OperationTier::PersistentChange,
+            guidance_topics: Vec::new(), handler: Handler::Legacy, requires_owner_approval: false, observes_household: false, location: "hub", tier: OperationTier::PersistentChange,
             invocation_path: format!("/api/assistant/operations/{OP_APPLY_MOVE_DEVICE_ROOM_PLAN}"),
             id: OP_APPLY_MOVE_DEVICE_ROOM_PLAN.to_string(),
             description: "Apply one explicitly confirmed device-room move while its server, contract, topology, plan, and source-placement preconditions remain current".to_string(),
@@ -554,6 +564,9 @@ fn build_registry() -> Vec<LightAssistantOperationDto> {
             op
         }));
     }
+    for op in &mut entries {
+        op.guidance_topics = guidance::topics().iter().filter(|t| t.operations.contains(&op.id)).map(|t| t.id.as_str()).collect();
+    }
     for apply in entries
         .iter_mut()
         .filter(|op| op.tier == OperationTier::PersistentChange)
@@ -602,6 +615,7 @@ pub fn light_assistant_contract_sha256() -> String {
             "schema_version": LIGHT_ASSISTANT_CONTRACT_SCHEMA_VERSION,
             "topology_snapshot_path": LIGHT_ASSISTANT_TOPOLOGY_PATH,
             "operations": operation_registry(),
+            "guidance_topics": guidance::topics(),
         }))
     })
     .clone()
@@ -623,6 +637,7 @@ pub fn build_light_assistant_contract(
         server_version,
         topology_snapshot_path: LIGHT_ASSISTANT_TOPOLOGY_PATH.to_string(),
         operations: operation_registry().to_vec(),
+        guidance_topics: guidance::topics(),
     })
 }
 
@@ -779,6 +794,8 @@ pub fn plan_light_assistant_device_room_move(
         contract_sha256,
         server_instance_id,
         topology_resource_sha256,
+        before: json!({"device_id":device_id,"parent_id":from_room_id,"placement":node.placement}),
+        after: json!({"device_id":device_id,"parent_id":to_room_id,"placement":MOVE_PLACEMENT}),
         device: LightAssistantNodeRefDto {
             id: device_id,
             name: canonical.name.clone(),

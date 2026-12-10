@@ -4,6 +4,10 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:rhythm_core/rhythm_core.dart';
 import '../providers/room_provider.dart';
+import '../config/platform_capabilities.dart';
+import '../config/platform_context.dart';
+import '../screens/hubs/assistant_room_day.dart';
+import '../services/virtual_experience_service.dart';
 import '../providers/server_sync_provider.dart';
 import 'home_assistant_device_setup.dart';
 import 'package:rhythm_sdk/rhythm_sdk.dart'
@@ -132,6 +136,14 @@ class _RoomSettingsSheetState extends State<RoomSettingsSheet> {
                   ),
                 ),
                 _buildRoomHeader(context),
+                if (PlatformCtx.isMobile && context.read<PlatformCapabilities?>()?.hasAccounts == true &&
+                    !VirtualExperienceService.instance.isActive)
+                  TextButton.icon(onPressed:() {
+                    final instance = context.read<ServerSyncProvider>().connectedServerInstanceId;
+                    if (instance == null) return;
+                    Navigator.of(context).push(MaterialPageRoute(builder:(_) => AssistantRoomDay(
+                      roomId:room.id,roomName:_roomName,instance:instance)));
+                  },icon:const Icon(Icons.schedule),label:const Text('View room day and schedule')),
                 if (widget.enableLivePreview) ...[
                   // Room orb preview with live CCT + light output
                   Selector<RoomProvider, (int?, int?, (int, int, int)?, bool)>(

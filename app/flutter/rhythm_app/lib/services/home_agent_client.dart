@@ -78,12 +78,18 @@ class HomeAgentClient {
   bool supportsSceneDrafts = false;
   bool supportsRoomLookup = false;
   bool supportsSurfaces = false;
+  bool supportsDocumentPlans = false;
+  bool supportsFullConfiguration = false;
+  bool supportsOutcomeControls = false;
 
   Future<bool> openSession() async {
     session = null;
     supportsSceneDrafts = false;
     supportsRoomLookup = false;
     supportsSurfaces = false;
+    supportsDocumentPlans = false;
+    supportsFullConfiguration = false;
+    supportsOutcomeControls = false;
     try {
       final state = await call('open');
       if (state['inference_provider'] != 'openai') return false;
@@ -91,6 +97,9 @@ class HomeAgentClient {
       supportsSceneDrafts = state['scene_drafts'] == true;
       supportsRoomLookup = state['room_lookup'] == true;
       supportsSurfaces = state['surfaces'] == true;
+      supportsDocumentPlans = state['document_plans'] == true;
+      supportsOutcomeControls = state['outcome_controls'] == true;
+      supportsFullConfiguration = state['full_configuration'] == true;
       return true;
     } on DioException catch (e) {
       final body = e.response?.data;

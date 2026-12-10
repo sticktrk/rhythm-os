@@ -9,6 +9,7 @@ import '../../config/feature_flags.dart';
 import '../../providers/home_provider.dart';
 import '../../providers/server_sync_provider.dart';
 import '../../services/auth_service.dart';
+import '../../services/analytics_service.dart';
 import '../../services/remote_access_service.dart';
 import '../../services/server_endpoint_resolver.dart';
 import '../../widgets/remote_tunnel_tile.dart';
@@ -49,16 +50,20 @@ class RhythmProScreen extends StatelessWidget {
           return ListView(
               padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
               children: [
-                const SettingsSectionHeader(title: 'Free during preview'),
+                const SettingsSectionHeader(title: 'Included with Rhythm'),
                 SettingsGroup(children: [
                   SettingsRow(
                     icon: Icons.chat_bubble_outline_rounded,
                     iconColor: CelestialColors.sunWarm,
-                    label: 'Lighting assistant',
+                    label: 'AI Assistant',
                     onTap: signedIn || FeatureFlags.auxSignIn
-                        ? () => LightingChatScreen.show(context)
+                        ? () => LightingChatScreen.show(context,
+                            source: AssistantEntry.rhythmPro)
                         : null,
                   ),
+                ]),
+                const SettingsSectionHeader(title: 'Free during preview'),
+                SettingsGroup(children: [
                   SettingsRow(
                       icon: Icons.account_circle_outlined,
                       iconColor: CelestialColors.accentBlue,
@@ -67,7 +72,7 @@ class RhythmProScreen extends StatelessWidget {
                           : 'Connect your Rhythm account',
                       subtitle: signedIn
                           ? user.email ?? 'Signed in'
-                          : 'Sign in to use lighting chat and remote access.',
+                          : 'Sign in to use AI Assistant and remote access.',
                       showChevron: !signedIn && FeatureFlags.auxSignIn,
                       onTap: !signedIn && FeatureFlags.auxSignIn
                           ? () => SignInModal.show(context)
@@ -302,8 +307,9 @@ class _RhythmProHubControlsState extends State<RhythmProHubControls> {
           showChevron: false,
           trailing: SettingsSwitch(
               value: settings.bulbProfileUpdates, onChanged: updates),
-          onTap:
-              updates == null ? null : () => updates(!settings.bulbProfileUpdates)),
+          onTap: updates == null
+              ? null
+              : () => updates(!settings.bulbProfileUpdates)),
       const SettingsDivider(),
       SettingsRow(
           icon: Icons.link,
@@ -315,7 +321,8 @@ class _RhythmProHubControlsState extends State<RhythmProHubControls> {
           showChevron: false,
           trailing:
               SettingsSwitch(value: settings.remoteMcp, onChanged: remoteMcp),
-          onTap: remoteMcp == null ? null : () => remoteMcp(!settings.remoteMcp)),
+          onTap:
+              remoteMcp == null ? null : () => remoteMcp(!settings.remoteMcp)),
       if (settings.remoteMcp) ...[
         const SettingsDivider(),
         SettingsRow(

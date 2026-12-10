@@ -49,6 +49,8 @@ struct Review {
     caller: Caller,
     origin: &'static LightAssistantOperationDto,
     apply: &'static LightAssistantOperationDto,
+    // The origin's own requirement, or the requirement of the change it reverts.
+    owner_approval: bool,
     args: Value,
     preview: Value,
     expires: u64,
@@ -57,6 +59,21 @@ struct Review {
 
 #[derive(Default)]
 pub struct PlanStore(BTreeMap<String, Review>);
+
+/// Whether a native plan is held for the owner's decision or is being applied.
+pub(super) fn is_pending(app: &AppState, id: &str) -> bool {
+    app.assistant_approvals
+        .0
+        .get(id)
+        .is_some_and(|r| matches!(r.status, Status::Awaiting | Status::Running))
+}
+
+pub(super) fn is_running(app: &AppState, id: &str) -> bool {
+    app.assistant_approvals
+        .0
+        .get(id)
+        .is_some_and(|r| matches!(r.status, Status::Running))
+}
 
 fn stale() -> LightAssistantError {
     LightAssistantError::conflict(
@@ -137,6 +154,7 @@ pub(super) fn register(
     caller: Caller,
     origin: &'static LightAssistantOperationDto,
     apply: &'static LightAssistantOperationDto,
+    owner_approval: bool,
     preview: &mut Value,
     started: u64,
 ) -> Result<()> {
@@ -164,6 +182,7 @@ pub(super) fn register(
         caller,
         origin,
         apply,
+        owner_approval: owner_approval || origin.requires_owner_approval,
         args,
         expires: preview["expires_at_epoch_ms"]
             .as_u64()
@@ -249,7 +268,7 @@ pub(super) async fn apply(
             }
             let review = s.assistant_approvals.0.get_mut(&id).unwrap();
             if caller.role == Some(ApiTokenRole::Agent)
-                && (!caller.unattended || review.origin.requires_owner_approval)
+                && (!caller.unattended || review.owner_approval)
             {
                 let first = matches!(review.status, Status::Reviewed);
                 review.status = Status::Awaiting;
@@ -279,24 +298,54 @@ async fn run(
 ) -> Result<Value> {
     // Continue recording the outcome if the client disconnects after dispatch.
     tokio::spawn(async move {
-        let mut result = transport::dispatch(state.clone(), op, args).await;
-        if let Ok(value) = &mut result {
-            if value.get("plan_id").is_some() {
-                value["plan_id"] = json!(id);
-            }
-        }
-        let mut s = state.lock().map_err(|_| unavailable())?;
-        if let Some(review) = s.assistant_approvals.0.get_mut(&id) {
-            let receipt = match &result {
-                Ok(value) => value.clone(),
-                Err(error) => {
-                    json!({"status":"failed","plan_id":id,"error":error.envelope().error})
+        let journal_state = state.clone();
+        let change_id = id.clone();
+        let preview = tokio::task::spawn_blocking(move || {
+            let id = change_id;
+            let mut app = journal_state.lock().map_err(|_| unavailable())?;
+            let review = app.assistant_approvals.0.get(&id).ok_or_else(stale)?;
+            let preview = review.preview.clone();
+            let origin = review.origin.id.clone();
+            let owner_approval = review.owner_approval;
+            if let Err(error) = history::begin(&mut app, &id, &origin, &preview, owner_approval) {
+                if let Some(review) = app.assistant_approvals.0.get_mut(&id) {
+                    review.status = Status::Reviewed;
                 }
-            };
-            review.status = Status::Completed(receipt);
-            review.expires = current_epoch_ms() + PLAN_LIFETIME_MS;
-        }
-        result
+                return Err(error);
+            }
+            Ok(preview)
+        })
+        .await
+        .map_err(|_| unavailable())??;
+        let mut result = transport::dispatch(state.clone(), op, args).await;
+        tokio::task::spawn_blocking(move || {
+            if let Ok(value) = &mut result {
+                if value.get("plan_id").is_some() {
+                    value["plan_id"] = json!(id);
+                }
+            }
+            let mut s = state.lock().map_err(|_| unavailable())?;
+            if let Err(mut error) = history::finish(&mut s, &id, &preview, &result) {
+                error.mutation_may_have_applied = true;
+                result = Err(error);
+            } else if let Ok(receipt) = &mut result {
+                receipt["change_id"] = json!(id);
+                receipt["operation"] = json!(op.id);
+            }
+            if let Some(review) = s.assistant_approvals.0.get_mut(&id) {
+                let receipt = match &result {
+                    Ok(value) => value.clone(),
+                    Err(error) => {
+                        json!({"status":"failed","plan_id":id,"error":error.envelope().error})
+                    }
+                };
+                review.status = Status::Completed(receipt);
+                review.expires = current_epoch_ms() + PLAN_LIFETIME_MS;
+            }
+            result
+        })
+        .await
+        .map_err(|_| unavailable())?
     })
     .await
     .map_err(|_| unavailable())?

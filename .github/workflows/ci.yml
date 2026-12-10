@@ -131,6 +131,8 @@ jobs:
         working-directory: admin-api
       - run: flutter pub get
         working-directory: app/flutter/rhythm_app
+      - run: npm ci
+        working-directory: cloud/lighting-agent
       - run: tools/ci/check-assistant-clients.sh "${RUNNER_TEMP}/hub-contract.json"
   dart:
     name: Dart tests (${{ matrix.package }})

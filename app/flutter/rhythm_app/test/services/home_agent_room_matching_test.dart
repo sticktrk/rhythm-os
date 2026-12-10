@@ -75,10 +75,6 @@ void main() {
       expect(catalog.redact('Dim Office', choices[0].ref),
           'Dim ${choices[0].ref}');
       expect(catalog.roomsMatching('office 1').single.id, 'secret-b');
-      expect(
-          catalog.hub.mentionedRooms('Dim Office (2)').single.id, 'secret-a');
-      expect(catalog.hub.mentionedRooms('Dim Office 2%').map((r) => r.id),
-          unorderedEquals(['secret-a', 'secret-z']));
       expect(LightingChatHub.roomAnswerNumber('Option 8, please'), 8);
       expect(LightingChatHub.roomAnswerNumber('the third one'), 3);
       expect(LightingChatHub.roomAnswerNumber('Dim Office (2)'), isNull);

@@ -4,6 +4,7 @@ mod harness;
 mod mdns_dependency_regression;
 mod scenario_absorb_offset;
 mod scenario_archived_device_discovery;
+mod scenario_assistant_evaluations;
 mod scenario_assistant_room_lighting;
 mod scenario_assistant_room_move;
 mod scenario_assistant_transport;

@@ -1,0 +1,124 @@
+[
+  {
+    "id": "day-curve",
+    "title": "The room’s daily curve",
+    "uri": "rhythm://hub/assistant/guidance/day-curve",
+    "text": "Resolve the room, its effective Day or Sleep mode and its current state before selecting a profile. Brightness and colour use separate bounds and can have different morning and evening shapes. On a super-Gaussian profile a smaller evening brightness width delays dimming. Editing only that width preserves warmth. A room curve override takes precedence over subsequent changes to the shared curve. Compare samples at the same local hours and distinguish a prediction from lamp readback.",
+    "operations": [
+      "explain_room_output",
+      "read_profile_curve",
+      "sample_room_curve",
+      "plan_profile_edit",
+      "plan_room_tuning",
+      "plan_room_profile_override"
+    ],
+    "scenario_tests": [
+      "scenario_assistant_room_lighting::tuning_preserves_warmth_and_other_rooms_and_requires_a_fresh_review",
+      "scenario_assistant_room_lighting::curve_draft_and_profile_edit_preserve_other_settings_and_match_the_canonical_resource"
+    ]
+  },
+  {
+    "id": "offsets",
+    "title": "Offsets and trials",
+    "uri": "rhythm://hub/assistant/guidance/offsets",
+    "text": "A time offset samples another point on the same profile. A brightness offset changes the level separately. Turning a room off and on can preserve offsets. Reset clears them, and crossing solar midnight clears time and brightness offsets. Trying an offset returns a room-bound restoration handle. Absorbing it edits the shared profile and clears offsets on other affected nodes, so inspect the full scope.",
+    "operations": [
+      "try_room_offset",
+      "plan_room_offset",
+      "plan_absorb_offset",
+      "undo_room_trial",
+      "explain_room_output",
+      "return_room_to_schedule"
+    ],
+    "scenario_tests": [
+      "scenario_brightness_offset::reset_clears_all_offsets",
+      "scenario_brightness_offset_persistence::dim_up_offset_survives_off_then_on_cycle",
+      "scenario_assistant_room_lighting::absorb_lists_every_cleared_offset_and_rejects_a_changed_neighbor_atomically"
+    ]
+  },
+  {
+    "id": "schedules",
+    "title": "Which schedule controls this room",
+    "uri": "rhythm://hub/assistant/guidance/schedules",
+    "text": "Hub Day/Sleep transitions select global modes. A room can instead have its own legacy wake/sleep times or a named schedule assignment with local overrides. Explicitly unscheduled is a distinct assignment. Read the node’s assignment, effective mode, and state before editing. A mode default is a target for a mode activation. A transition can target a clock time or solar event. Preserve any triggers and room defaults the resident still needs. Editing only a room default for the active mode takes effect on the next mode activation. Manually running a named transition reapplies the destination mode.",
+    "operations": [
+      "explain_room_output",
+      "read_automation_settings",
+      "read_room_lighting_setup",
+      "plan_mode_settings_edit",
+      "plan_room_mode_default_edit",
+      "plan_mode_transitions_edit",
+      "plan_light_schedule_edit",
+      "plan_schedule_assignment_edit",
+      "plan_schedule_override_edit",
+      "run_mode_transition",
+      "run_schedule_transition",
+      "set_house_lighting_mode"
+    ],
+    "scenario_tests": [
+      "scenario_resolved_schedule_mode::legacy_schedule_mode_reaches_every_readback_and_inherited_child",
+      "scenario_schedule_reset_defaults::reset_uses_named_schedule_defaults_through_the_node_action_api",
+      "scenario_mode_room_defaults::put_mode_applies_room_defaults_on_mode_activation"
+    ]
+  },
+  {
+    "id": "scene-holds",
+    "title": "What a whole-home scene holds",
+    "uri": "rhythm://hub/assistant/guidance/scene-holds",
+    "text": "Applying a whole-home scene establishes Mood bindings for eligible managed targets. Automatic Day/Sleep boundaries, schedule replay and ordinary rediscovery preserve held scene output. A manual mode change can apply its room defaults and leave the scene. A room in ordinary custom Mood can still follow its scheduled default. Read the current binding before changing a scene. A room dim button adjusts brightness while keeping the scene colour.",
+    "operations": [
+      "plan_home_scene_edit",
+      "plan_scene_edit",
+      "plan_scene_preview_commit_edit",
+      "preview_room_scene_draft",
+      "apply_room_scene",
+      "explain_room_output",
+      "set_house_lighting_mode"
+    ],
+    "scenario_tests": [
+      "scenario_home_scene_automatic_hold::global_sleep_default_must_not_exit_halloween",
+      "scenario_home_scene_automatic_hold::manual_mode_exit_and_ordinary_custom_mood_keep_existing_schedule_behavior",
+      "scenario_home_scene_brightness::home_scene_suppresses_direct_child_motion_even_with_a_custom_child_binding",
+      "scenario_home_scene_party_controls::room_dim_button_keeps_the_halloween_color"
+    ]
+  },
+  {
+    "id": "motion-and-off",
+    "title": "Off, Low Glow and motion ownership",
+    "uri": "rhythm://hub/assistant/guidance/motion-and-off",
+    "text": "Configured Off can enter standby with Low Glow. Explicit hard off turns lights off. Motion activation depends on its target, activation preference and the hub light breaker. Motion clear can begin a countdown owned by motion. A manual Off can turn the room off even with a cached active motion sensor. Use observed input and output to diagnose a missed activation. Explicit app power or room-state changes can cancel a running motion countdown.",
+    "operations": [
+      "control_room_power",
+      "explain_room_output",
+      "plan_node_preferences_edit",
+      "plan_motion_target",
+      "plan_input_binding_edit",
+      "plan_light_breaker_edit",
+      "read_automation_settings"
+    ],
+    "scenario_tests": [
+      "scenario_motion_plus_button::off_press_overrides_motion_active_cache",
+      "scenario_coverage_buffer_logs::motion_clear_enters_warning_then_owned_timeout_turns_room_off",
+      "scenario_coverage_buffer_logs::motion_timeout_respects_disabled_low_glow_over_a_standby_mode_default",
+      "scenario_light_breaker::disabled_light_breaker_blocks_motion_control_but_keeps_input_event"
+    ]
+  },
+  {
+    "id": "ownership",
+    "title": "Managed lights and physical setup",
+    "uri": "rhythm://hub/assistant/guidance/ownership",
+    "text": "Check the selected hub and the integration that owns each light before proposing a change. In Home Assistant only the selected delegated lights can be managed. An external manual override can leave one lamp paused while its siblings adapt. An accepted command or a predicted curve alone cannot verify the colour or power at the device. Use per-light readback and ask the resident to confirm a visible effect when needed. Use a handoff for pairing, permissions and physical work.",
+    "operations": [
+      "explain_room_output",
+      "read_lighting_state",
+      "audition_light",
+      "get_handoff",
+      "plan_managed_ha_lights",
+      "identify_device"
+    ],
+    "scenario_tests": [
+      "scenario_ha_manual_override::manual_override_survives_later_periodic_tick_while_sibling_adapts",
+      "scenario_assistant_room_lighting::standalone_room_with_direct_and_ha_lights_reports_each_source_independently"
+    ]
+  }
+]

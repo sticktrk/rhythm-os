@@ -1447,6 +1447,9 @@ pub fn handle_put_config_with_options_and_precondition(
     if let Some(id) = profile_id {
         config.id = id.to_string();
     }
+    if let Err(msg) = commands::validate_profile_document(&config) {
+        return ApiResponse::bad_request(msg);
+    }
     match commands::do_config_set_with_options_if_matches(
         state,
         config,
@@ -1837,6 +1840,30 @@ pub fn handle_get_transitions(state: &SharedState) -> ApiResponse {
     }
 }
 
+/// On an edit, a new timed transition is enabled by default. Older stored
+/// settings retain their migration default and an explicitly paused rule stays paused.
+pub(crate) fn parse_transition_edits(
+    value: &Value,
+    current: &[rhythm_core::ModeTransitionConfig],
+) -> Result<Vec<rhythm_core::ModeTransitionConfig>, String> {
+    let entries = value
+        .as_array()
+        .ok_or("Invalid transitions: expected a list")?;
+    let transitions =
+        serde_json::from_value::<Vec<rhythm_core::ModeTransitionConfig>>(value.clone())
+            .map_err(|e| format!("Invalid transitions: {e}"))?;
+    let mut transitions = rhythm_core::normalize_mode_transition_configs(transitions);
+    for (raw, transition) in entries.iter().zip(&mut transitions) {
+        if raw.get("trigger_enabled").is_none() {
+            transition.trigger_enabled = current
+                .iter()
+                .find(|old| old.id == transition.id)
+                .is_none_or(|old| old.trigger_enabled);
+        }
+    }
+    Ok(transitions)
+}
+
 pub fn handle_put_transitions(state: &SharedState, body: &Value) -> ApiResponse {
     if body.get("rhythm_interval_secs").is_some() {
         return ApiResponse::bad_request(
@@ -1865,9 +1892,13 @@ pub fn handle_put_transitions(state: &SharedState, body: &Value) -> ApiResponse 
     }
     let mode_transitions = match body.get("transitions").cloned() {
         Some(value) => {
-            match serde_json::from_value::<Vec<rhythm_core::ModeTransitionConfig>>(value) {
+            let current = match state.lock() {
+                Ok(app) => app.mode_transition_configs(),
+                Err(_) => return ApiResponse::server_error("Hub state unavailable"),
+            };
+            match parse_transition_edits(&value, &current) {
                 Ok(transitions) => Some(transitions),
-                Err(_) => return ApiResponse::bad_request("Invalid transitions"),
+                Err(error) => return ApiResponse::bad_request(&error),
             }
         }
         None => None,
@@ -1949,10 +1980,11 @@ pub fn handle_put_light_schedules(state: &SharedState, body: &Value) -> ApiRespo
     let Some(value) = body.get("schedules").cloned() else {
         return ApiResponse::bad_request("Missing schedules");
     };
-    let schedules = match serde_json::from_value::<Vec<rhythm_core::LightScheduleConfig>>(value) {
-        Ok(schedules) => schedules,
-        Err(error) => return ApiResponse::bad_request(&format!("Invalid schedules: {error}")),
-    };
+    let mut schedules =
+        match serde_json::from_value::<Vec<rhythm_core::LightScheduleConfig>>(value.clone()) {
+            Ok(schedules) => schedules,
+            Err(error) => return ApiResponse::bad_request(&format!("Invalid schedules: {error}")),
+        };
     let Some(expected_value) = body.get("expected_schedules").cloned() else {
         return ApiResponse::bad_request("Missing expected_schedules");
     };
@@ -1963,6 +1995,18 @@ pub fn handle_put_light_schedules(state: &SharedState, body: &Value) -> ApiRespo
                 return ApiResponse::bad_request(&format!("Invalid expected_schedules: {error}"))
             }
         };
+    for (doc, schedule) in value.as_array().into_iter().flatten().zip(&mut schedules) {
+        if let Some(raw) = doc.get("transitions") {
+            let existing = expected_schedules
+                .iter()
+                .find(|s| s.id == schedule.id)
+                .map_or(&[][..], |s| s.transitions.as_slice());
+            schedule.transitions = match parse_transition_edits(raw, existing) {
+                Ok(rules) => rules,
+                Err(error) => return ApiResponse::bad_request(&error),
+            };
+        }
+    }
     let correlation_id = correlation_id_from_body(body);
     match commands::do_light_schedules_set_guarded_with_correlation(
         state,

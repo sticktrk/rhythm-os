@@ -238,6 +238,5 @@ void main() {
           client: ScriptedAgent(),
           hub: previewHub(),
           current: () => true,
-          guided: () {},
           initialRoomId: 'a')));
 }

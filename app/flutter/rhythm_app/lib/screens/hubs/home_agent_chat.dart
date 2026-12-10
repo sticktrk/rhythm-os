@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 import 'package:a2ui_flutter/a2ui_flutter.dart' show A2uiSurface;
 import 'package:dio/dio.dart';
+import 'package:rhythm_sdk/rhythm_sdk.dart' show RhythmAssistantTier;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart' show PlatformException;
 import 'package:image_picker/image_picker.dart';
@@ -15,6 +16,7 @@ import '../../services/home_agent_client.dart';
 import '../../services/home_agent_catalog.dart';
 import '../../services/lighting_chat_service.dart';
 import '../../widgets/assistant_chat_widgets.dart';
+import '../../widgets/assistant_day_comparison.dart';
 import '../../widgets/solar_orbit.dart' show CelestialColors;
 
 class HomeAgentChat extends StatefulWidget {
@@ -23,13 +25,11 @@ class HomeAgentChat extends StatefulWidget {
       required this.client,
       required this.hub,
       required this.current,
-      required this.guided,
       this.initialRoomId,
       this.pickPhoto = pickLightingPhoto});
   final HomeAgentClient client;
   final LightingChatHub hub;
   final bool Function() current;
-  final VoidCallback guided;
   final String? initialRoomId;
   final Future<Uint8List?> Function(ImageSource) pickPhoto;
   @override
@@ -39,6 +39,7 @@ class HomeAgentChat extends StatefulWidget {
 class _HomeAgentChatState extends State<HomeAgentChat> {
   final _input = TextEditingController(), _scroll = ScrollController();
   final _messages = <({bool resident, String text, bool share})>[];
+  int _shareHistoryFrom = 0;
   final _reviews = <int, AgentReview>{};
   HomeAgentCatalog? _catalog;
   CustomerAction? _plan, _motion;
@@ -57,6 +58,11 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
   late final _tuning = RoomTuningSession(onReview: _reviewTuning);
   final _surfaces = <int, String>{};
   final _surfaceNotes = <int, String>{};
+  final _outcomes =
+      <int, ({String kind, AgentTarget target, CustomerAction data})>{};
+  List<CustomerAction>? _changes;
+  ({CustomerAction change, CustomerAction review})? _revert;
+  ({String roomId, String trialId, num? offset})? _trial;
   bool _busy = false;
   bool _designingScene = false;
   bool get _live => mounted && widget.current();
@@ -102,6 +108,7 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
           [401, 403].contains(e.response?.statusCode)) {
         setState(() {
           _messages.clear();
+          _shareHistoryFrom = 0;
           _history = [];
           _motion = null;
           _roomQuestion = null;
@@ -113,6 +120,9 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
           _reviews.clear();
           _plan = null;
           _catalog = null;
+          _changes = null;
+          _revert = null;
+          _trial = null;
           _input.clear();
           _clearSurfaces();
         });
@@ -120,8 +130,8 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
             'Account or home access has changed. Reopen the assistant to check access.');
       } else if (_live) {
         _add(e is DioException && e.response?.statusCode == 429
-            ? 'You’ve reached today’s chat limit. Guided tools are available.'
-            : 'That step could not be verified. Refresh progress or continue in Guided tools.');
+            ? 'You’ve reached today’s chat limit. Try again tomorrow.'
+            : 'That step could not be verified. Refresh progress to check the result.');
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -131,9 +141,11 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
   Future<void> _open({bool renewSession = false}) async {
     if ((renewSession || widget.client.session == null) &&
         !await widget.client.openSession()) {
-      _add('Reopen lighting chat to reconnect to the assistant.');
+      _add('Reopen AI Assistant to reconnect.');
       return;
     }
+    if (!_live) return;
+    await loadAssistantControlCatalog();
     if (!_live) return;
     final catalog = await HomeAgentCatalog.load(widget.hub, widget.client);
     if (!_live) return;
@@ -192,7 +204,13 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
 
   Future<void> _reloadCatalog() async {
     final catalog = await HomeAgentCatalog.load(widget.hub, widget.client);
-    if (_live) setState(() => _catalog = catalog);
+    if (_live) {
+      setState(() {
+        catalog.shareConfiguration =
+            _catalog?.shareConfiguration ?? catalog.shareConfiguration;
+        _catalog = catalog;
+      });
+    }
   }
 
   void _askForRoom(String request, List<AgentTarget> candidates,
@@ -336,7 +354,10 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
       String? outstandingRequest,
       bool clarified = false}) async {
     final catalog = _catalog!;
-    final history = _messages.where((m) => includeHistory && m.share).toList();
+    final history = _messages
+        .skip(_shareHistoryFrom)
+        .where((m) => includeHistory && m.share)
+        .toList();
     // The grounded turn ends with the original request. Its earlier bubble is
     // already in the transcript, and the local room answer stays on the phone.
     if (clarified && history.lastOrNull?.resident == true) history.removeLast();
@@ -360,6 +381,11 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
         {'role': 'user', 'text': redacted}
       ],
       'targets': context,
+      if (context.any((row) => row.containsKey('configuration')))
+        'share_configuration': true,
+      if (catalog.modelContract(context) case final contract?)
+        'contract': contract,
+      if (widget.client.supportsOutcomeControls) 'outcomes': true,
       if (roomLookup != null) 'room_lookup': roomLookup,
       if (roomLookup == true &&
           catalog.rooms.length == 1 &&
@@ -402,7 +428,12 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
           'turn': const Uuid().v4(),
           'messages': turn['messages'],
           'room_lookup': false,
+          if (widget.client.supportsOutcomeControls) 'outcomes': true,
           'targets': scoped,
+          if (scoped.any((row) => row.containsKey('configuration')))
+            'share_configuration': true,
+          if (catalog.modelContract(scoped) case final contract?)
+            'contract': contract,
           'selected': inferred.ref,
           if (surfaces) 'surfaces': true
         };
@@ -416,6 +447,13 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
           visible = visible.replaceAll(t.ref, catalog.targetLabel(t));
         }
         _add(visible, share: true);
+      }
+      if (widget.client.supportsOutcomeControls && reply['outcome'] != null) {
+        await _showOutcome(
+            reply['outcome'],
+            (turn['targets'] as List).cast<CustomerAction>(),
+            outstandingRequest ?? prompt);
+        if (!_live) return;
       }
       if (surfaces && reply['a2ui'] != null) await _showSurface(reply['a2ui']);
       if (!_live) return;
@@ -462,6 +500,7 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
     _tuning.clear();
     _surfaces.clear();
     _surfaceNotes.clear();
+    _outcomes.clear();
   }
 
   /// Shows a Worker-described room setting under the turn's last bubble,
@@ -471,8 +510,9 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
     final anchor = _messages.length - 1;
     String? unused, note;
     try {
-      final request = _tuning.accept(
-          messages, (ref) => catalog.targets[ref]?.kind == 'r');
+      final request =
+          _tuning.accept(messages, (ref) => catalog.targets[ref]?.kind == 'r');
+      if (!_live) return;
       unused = request.surfaceId;
       final room = catalog.targets[request.target]!;
       final values = await catalog.roomTuning(room, request.setting);
@@ -490,8 +530,7 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
         setState(() => _surfaces[anchor] = request.surfaceId);
       }
     } on FormatException {
-      note =
-          'That room setting couldn’t be shown. Describe the change again or use Guided tools.';
+      note = 'That room setting couldn’t be shown. Describe the change again.';
     } on DioException {
       note = 'The hub didn’t share this room’s current setting. Try again.';
     } finally {
@@ -552,6 +591,256 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
             includeHistory: false);
       });
 
+  Future<void> _showOutcome(
+      Object? raw, List<CustomerAction> offered, String prompt) async {
+    if (!validOutcome(raw)) throw const FormatException('Unsupported control');
+    final ref = (raw as Map)['target'] as String,
+        kind = raw['component'] as String;
+    final target = _catalog!.targets[ref];
+    if (target?.kind != 'r' ||
+        !offered.any((t) =>
+            t['ref'] == ref &&
+            (t['included'] == true || kind == 'choose_room'))) {
+      return;
+    }
+    var data = <String, dynamic>{};
+    if (kind == 'choose_room') {
+      _askForRoom(prompt, _catalog!.rooms);
+    } else if (kind == 'explain_room') {
+      data =
+          await widget.hub.call('explain_room_output', {'room_id': target!.id});
+      if (data['room_id'] != target.id || data['explanation'] is! Map) return;
+    } else if ({'day_comparison', 'color_timeline'}.contains(kind)) {
+      if (widget.hub.contract
+              ?.operation('read_profile_curve')
+              ?.inputSchema['properties']?['room_id'] ==
+          null) {
+        return;
+      }
+      final day = await widget.hub
+          .call('read_profile_curve', {'room_id': target!.id, 'view': 'day'});
+      if (day['room_id'] != target.id) return;
+      data = {'samples': await daySamples(day['day_comparison'])};
+    }
+    if (!_live) return;
+    if (_messages.isEmpty) _add(_catalog!.targetLabel(target!));
+    setState(() => _outcomes[_messages.length - 1] =
+        (kind: kind, target: target!, data: data));
+  }
+
+  Widget _outcomeCard(
+      ({String kind, AgentTarget target, CustomerAction data}) chosen,
+      bool enabled) {
+    final (:kind, :target, :data) = chosen;
+    final trial = _trial;
+    switch (kind) {
+      case 'choose_room':
+        if (_roomQuestion == null) return const SizedBox.shrink();
+        return Wrap(spacing: 8, children: [
+          for (final (index, room) in _roomQuestion!.rooms.indexed)
+            ActionChip(
+                label: Text(_catalog!.targetLabel(room)),
+                onPressed: enabled ? () => _send('${index + 1}') : null)
+        ]);
+      case 'day_comparison':
+      case 'color_timeline':
+        return AssistantReviewCard(children: [
+          Text(_catalog!.targetLabel(target)),
+          AssistantDayComparison(
+              samples: data['samples'],
+              readOnly: true,
+              showColors: kind == 'color_timeline')
+        ]);
+      case 'explain_room':
+        final explanation = data['explanation'] as Map;
+        String label(String key) => key.replaceAll('_', ' ');
+        final blocked = (explanation['automation_suppressed_by'] as List? ?? [])
+            .whereType<String>()
+            .map(label);
+        final lamps = (data['light_readback'] as List? ?? [])
+            .whereType<Map>()
+            .where((lamp) =>
+                lamp['control_scope'] == 'ha_selected' &&
+                lamp['adaptation_enabled'] is bool)
+            .toList();
+        final names = {for (final node in widget.hub.nodes) node.id: node.name};
+        return AssistantReviewCard(children: [
+          Text(_catalog!.targetLabel(target)),
+          Text(
+              'Current output uses ${label(explanation['output_rule'] ?? 'current profile')}.'),
+          if (blocked.isNotEmpty)
+            Text('Automation is paused by ${blocked.join(', ')}.'),
+          for (final (i, lamp) in lamps.indexed)
+            Text('${names[lamp['light_id']] ?? 'Lamp ${i + 1}'} · '
+                '${lamp['adaptation_enabled'] == true ? 'Adapting' : 'Adaptation paused'}')
+        ]);
+      case 'try_now':
+        if (!widget.hub.tools.contains('try_room_offset')) {
+          return const SizedBox.shrink();
+        }
+        return AssistantReviewCard(children: [
+          Text(
+              'Try the daily curve in ${_catalog!.targetLabel(target)} for one minute'),
+          Wrap(spacing: 8, children: [
+            for (final minutes in [-60, 60])
+              OutlinedButton(
+                  onPressed: enabled ? () => _tryOffset(target, minutes) : null,
+                  child:
+                      Text(minutes < 0 ? 'One hour earlier' : 'One hour later'))
+          ])
+        ]);
+      case 'keep_or_revert':
+        if (trial == null || trial.roomId != target.id) {
+          return const AssistantNote(
+              'There is no current preview for this room.');
+        }
+        return _trialControls(target, enabled);
+      default:
+        return const SizedBox.shrink();
+    }
+  }
+
+  Future<void> _tryOffset(AgentTarget target, int minutes) => _run(() async {
+        final result = await widget.hub.call('try_room_offset',
+            {'room_id': target.id, 'offset_minutes': minutes});
+        if (!_live) return;
+        if (result['room_id'] != target.id || result['trial_id'] is! String) {
+          throw StateError('Unverified preview');
+        }
+        setState(() => _trial = (
+              roomId: target.id,
+              trialId: result['trial_id'] as String,
+              offset: minutes
+            ));
+        _add(
+            'The hub started a one-minute preview in ${_catalog!.targetLabel(target)}.');
+      });
+
+  Widget _trialControls(AgentTarget target, bool enabled) =>
+      Wrap(spacing: 8, children: [
+        if (_trial?.offset != null &&
+            widget.client.supportsDocumentPlans &&
+            target.tools.contains('plan_room_offset'))
+          OutlinedButton(
+              onPressed: enabled ? () => _keepTrial(target) : null,
+              child: const Text('Review keeping this offset')),
+        if (widget.hub.canUndo)
+          OutlinedButton.icon(
+              onPressed: enabled ? _undoTrial : null,
+              icon: const Icon(Icons.undo),
+              label: const Text('Undo preview'))
+      ]);
+
+  Future<void> _keepTrial(AgentTarget target) => _run(() async {
+        final trial = _trial;
+        if (trial == null ||
+            trial.offset == null ||
+            trial.roomId != target.id) {
+          return;
+        }
+        final ended = await widget.hub.call('undo_room_trial',
+            {'room_id': trial.roomId, 'trial_id': trial.trialId});
+        if (!_live) return;
+        if (ended['room_id'] != target.id ||
+            ended['server_acknowledged'] != true) {
+          throw StateError('Preview has changed');
+        }
+        setState(() => _trial = null);
+        final contract = _catalog!
+            .modelContract([_sceneContext(target, 'plan_room_offset')]);
+        final reply = await widget.client.call('propose', {
+          'id': const Uuid().v4(),
+          'contract': contract,
+          'step': {
+            'target': target.ref,
+            'operation': 'plan_room_offset',
+            'arguments': {'offset_minutes': trial.offset}
+          }
+        });
+        await _showState(reply, prepare: true);
+      });
+
+  void _configurationSharing() {
+    final catalog = _catalog;
+    if (_live && catalog != null) {
+      setState(() {
+        catalog.shareConfiguration = !catalog.shareConfiguration;
+        // Prior replies can quote a named scene or a previous configuration.
+        // Keep them on screen and start the next inference with fresh context.
+        _shareHistoryFrom = _messages.length;
+        _roomQuestion = null;
+      });
+    }
+  }
+
+  Future<void> _historyMenu() => _run(() async {
+        final result = await widget.hub.call('read_change_history', {});
+        if (!_live || result['changes'] is! List) return;
+        setState(() {
+          _changes = (result['changes'] as List)
+              .whereType<Map>()
+              .map(CustomerAction.from)
+              .toList();
+          _revert = null;
+        });
+      });
+
+  Future<void> _reviewRevert(CustomerAction change) => _run(() async {
+        final review = await widget.hub
+            .call('plan_revert_change', {'change_id': change['change_id']});
+        if (!_live) return;
+        final op = review['operation'];
+        if (review['reverts_change_id'] != change['change_id'] ||
+            review['apply_arguments']?['plan_id'] != review['plan_id'] ||
+            review['server_instance_id'] != widget.client.instance ||
+            op is! String ||
+            !op.startsWith('apply_') ||
+            !widget.hub.catalog.contains(op) ||
+            review['plan_id'] is! String) {
+          throw const FormatException(
+              'The original change can no longer be reverted.');
+        }
+        setState(() => _revert = (change: change, review: review));
+      });
+
+  Future<void> _applyRevert() => _run(() async {
+        final review = _revert!.review;
+        setState(() => _revert = null);
+        final result = await widget.hub.call(review['operation'], {
+          if (review['apply_arguments'] is Map)
+            ...CustomerAction.from(review['apply_arguments']),
+          'plan_id': review['plan_id'],
+          'confirmed': true,
+        });
+        if (!_live) return;
+        final verified = result['server_instance_id'] ==
+                widget.client.instance &&
+            result['operation'] == review['operation'] &&
+            result['plan_id'] == review['plan_id'] &&
+            (result['status'] == 'applied' ||
+                (result['status'] == 'acknowledged' &&
+                    result['result'] is Map &&
+                    result['result']['canonical_readback_verified'] == true));
+        _add(verified
+            ? 'The hub restored the previous settings.'
+            : result['status'] == 'awaiting_owner_approval'
+                ? 'The owner can review the restoration in Assistant access.'
+                : 'Check the hub’s current settings to verify the restoration.');
+        setState(() => _changes = null);
+      });
+
+  Future<void> _undoTrial() => _run(() async {
+        final trial = _trial!;
+        final reply = await widget.hub.call('undo_room_trial',
+            {'room_id': trial.roomId, 'trial_id': trial.trialId});
+        if (!_live) return;
+        setState(() => _trial = null);
+        _add(reply['room_id'] == trial.roomId &&
+                reply['server_acknowledged'] == true
+            ? 'The hub ended the preview.'
+            : 'Check the room to verify the preview ended.');
+      });
+
   Future<void> _apply() => _run(() async {
         final planId = _plan!['id'];
         unawaited(AnalyticsService()
@@ -586,6 +875,17 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
             final res =
                 await widget.hub.call(preview.operation, preview.arguments);
             if (!_live) return;
+            if (widget.hub.canUndo &&
+                res['room_id'] == preview.target.id &&
+                res['trial_id'] is String &&
+                {'set_room_color', 'try_room_offset'}
+                    .contains(preview.operation)) {
+              setState(() => _trial = (
+                    roomId: preview.target.id,
+                    trialId: res['trial_id'] as String,
+                    offset: preview.arguments['offset_minutes'] as num?
+                  ));
+            }
             if (preview.operation == 'start_motion_walk' &&
                 res['status'] == 'walk_started' &&
                 res['walk_id'] is String) {
@@ -611,8 +911,14 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
                 }
               }
             } else if (res['server_instance_id'] == widget.client.instance &&
+                (_catalog?.documentPlans.containsKey(step['operation']) !=
+                        true ||
+                    (res['operation'] == preview.operation &&
+                        res['plan_id'] == preview.arguments['plan_id'])) &&
                 (res['canonical_readback_verified'] == true ||
-                    (res['status'] == 'applied' && res.containsKey('after')))) {
+                    (res['status'] == 'applied' &&
+                        (res.containsKey('after') ||
+                            res.containsKey('canonical_readback'))))) {
               outcome = 'verified';
             } else if (res['server_instance_id'] == widget.client.instance &&
                 ['queued', 'partially_applied'].contains(res['status'])) {
@@ -708,9 +1014,12 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
           final isDraft = step['operation'] == 'plan_generated_home_scene';
           final isHomeApply = step['operation'] == 'plan_home_scene_edit';
           final isTuning = step['operation'] == 'plan_room_tuning';
+          final isDocument =
+              _catalog?.documentPlans.containsKey(step['operation']) == true;
           if ((((isDraft || isHomeApply) &&
                       widget.client.supportsSceneDrafts) ||
-                  isTuning) &&
+                  isTuning ||
+                  isDocument) &&
               res['plan_id'] == receipt) {
             if (isDraft) await _reloadCatalog();
             if (!_live) return;
@@ -733,6 +1042,19 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
                   'applied' when res['after'] is Map => 'verified',
                   _ => null
                 };
+              } else if (isDocument &&
+                  !isDraft &&
+                  !isHomeApply &&
+                  !isTuning &&
+                  widget.hub.contract
+                          ?.operation(res['operation'] ?? '')
+                          ?.tier ==
+                      RhythmAssistantTier.persistentChange &&
+                  res['status'] == 'applied' &&
+                  (res['canonical_readback_verified'] == true ||
+                      res.containsKey('after') ||
+                      res.containsKey('canonical_readback'))) {
+                outcome = 'verified';
               } else if (isTuning &&
                   res['operation'] == 'apply_room_tuning' &&
                   res['status'] == 'applied' &&
@@ -775,7 +1097,7 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
                 '${_catalog!.targetLabel(target)} now targets ${r['canonical_brightness']}% at ${r['canonical_kelvin']} K. The earlier command outcome is uncertain.');
           } else {
             _add(
-                'Read the current configuration in Guided tools before preparing another change.');
+                'Check the current settings on your hub before preparing another change.');
           }
         }
       });
@@ -806,7 +1128,11 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
         if (!_live) return;
         setState(() {
           _catalog = null;
+          _changes = null;
+          _revert = null;
+          _trial = null;
           _messages.clear();
+          _shareHistoryFrom = 0;
           _history = [];
           _motion = null;
           _roomQuestion = null;
@@ -853,6 +1179,18 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
     return words.isEmpty ? words : words[0].toUpperCase() + words.substring(1);
   }
 
+  /// One plain sentence saying what an undo puts back.
+  String _revertSummary(CustomerAction change, HomeAgentCatalog? catalog) {
+    final what =
+        '“${_operation(change['operation']?.toString() ?? 'Change')}”';
+    return switch (change['room_id']) {
+      final String room =>
+        'Puts ${catalog?.nameFor(room) ?? 'this room'} back to how it was '
+            'before $what.',
+      _ => 'Puts things back to how they were before $what.',
+    };
+  }
+
   Color _statusColor(String status) => switch (status) {
         'observed' || 'acknowledged' || 'verified' => const Color(0xFF22C55E),
         'claimed' ||
@@ -883,16 +1221,18 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
         catalog.canCreateHomeScene;
     return PostHogMaskWidget(
         child: RhythmAssistantPage(
-            title: 'Lighting assistant',
+            title: 'AI Assistant',
             actions: [
               PopupMenuButton<String>(
                   tooltip: 'More options',
                   icon: const Icon(Icons.more_horiz),
                   onSelected: (v) {
-                    if (v == 'scene') {
+                    if (v == 'configuration') {
+                      _configurationSharing();
+                    } else if (v == 'history') {
+                      _historyMenu();
+                    } else if (v == 'scene') {
                       _startScene();
-                    } else if (v == 'guided') {
-                      widget.guided();
                     } else if (v == 'refresh') {
                       _run(_catalog == null ? _open : _refresh);
                     } else {
@@ -900,11 +1240,24 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
                     }
                   },
                   itemBuilder: (_) => [
+                        if (catalog != null &&
+                            (widget.client.supportsFullConfiguration ||
+                                catalog.documentPlans.isNotEmpty))
+                          PopupMenuItem(
+                              enabled: !_busy,
+                              value: 'configuration',
+                              child: Text(catalog.shareConfiguration
+                                  ? 'Stop sharing lighting settings'
+                                  : 'Share lighting settings in this chat')),
+                        if (widget.hub.catalog.containsAll(
+                            {'read_change_history', 'plan_revert_change'}))
+                          PopupMenuItem(
+                              enabled: !_busy && !_pending,
+                              value: 'history',
+                              child: const Text('Change history')),
                         if (canDesign && !_designingScene)
                           const PopupMenuItem(
                               value: 'scene', child: Text('Make a scene')),
-                        const PopupMenuItem(
-                            value: 'guided', child: Text('Guided tools')),
                         const PopupMenuItem(
                             value: 'refresh', child: Text('Refresh progress')),
                         const PopupMenuItem(
@@ -975,6 +1328,8 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
                                 child: A2uiSurface(
                                     key: ObjectKey(surface),
                                     surface: surface))),
+                      if (_outcomes[i] case final outcome?)
+                        _outcomeCard(outcome, canAsk),
                     ],
                     if (plan != null && steps.isNotEmpty)
                       Padding(
@@ -1024,6 +1379,16 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
                                   onCheck: _busy
                                       ? null
                                       : () => _inspect(plan['id'], i, s)),
+                              if (_reviews[i]?.dayComparison?['samples']
+                                  case final List samples)
+                                AssistantDayComparison(
+                                    roomName:
+                                        _reviews[i]?.dayComparison?['room_name']
+                                            as String?,
+                                    samples: samples
+                                        .map((s) =>
+                                            CustomerAction.from(s as Map))
+                                        .toList()),
                               if (_savedScene(plan['id'], s) != null)
                                 FilledButton.tonal(
                                     onPressed: _busy
@@ -1059,6 +1424,99 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
                               ]),
                             ],
                           ])),
+                    if (_trial case final trial?)
+                      if (catalog?.rooms
+                              .where((r) => r.id == trial.roomId)
+                              .firstOrNull
+                          case final target?)
+                        _trialControls(target, canAsk),
+                    if (_changes case final changes?)
+                      AssistantReviewCard(children: [
+                        Row(children: [
+                          const Expanded(child: Text('Change history')),
+                          IconButton(
+                              tooltip: 'Close history',
+                              onPressed: () => setState(() {
+                                    _changes = null;
+                                    _revert = null;
+                                  }),
+                              icon: const Icon(Icons.close))
+                        ]),
+                        if (changes.isEmpty)
+                          const Text('No saved changes yet.'),
+                        for (final change in changes)
+                          ListTile(
+                              title: Text(_operation(
+                                  change['operation']?.toString() ?? 'Change')),
+                              subtitle: Text([
+                                if (change['room_id'] case final String room)
+                                  catalog?.nameFor(room) ?? room,
+                                if (change['applied_at_epoch_ms']
+                                    case final int ms)
+                                  DateTime.fromMillisecondsSinceEpoch(ms)
+                                      .toLocal()
+                                      .toString()
+                                      .split('.')
+                                      .first
+                              ].join(' · ')),
+                              trailing: change['can_revert'] == true
+                                  ? TextButton(
+                                      onPressed: _busy || _pending
+                                          ? null
+                                          : () => _reviewRevert(change),
+                                      child: const Text('Review undo'))
+                                  : null),
+                        if (_revert case (:final change, :final review)?) ...[
+                          const Divider(),
+                          const Text('Restore previous settings'),
+                          Text(_revertSummary(change, catalog)),
+                          Theme(
+                              data: Theme.of(context)
+                                  .copyWith(dividerColor: Colors.transparent),
+                              child: ExpansionTile(
+                                  tilePadding: EdgeInsets.zero,
+                                  childrenPadding:
+                                      const EdgeInsets.only(bottom: 8),
+                                  expandedAlignment: Alignment.centerLeft,
+                                  iconColor: CelestialColors.accentBlue,
+                                  collapsedIconColor:
+                                      CelestialColors.textSecondary,
+                                  title: Text('Review exact changes',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .labelLarge),
+                                  children: [
+                                    SelectableText(
+                                        const JsonEncoder.withIndent('  ')
+                                            .convert({
+                                          for (final key in [
+                                            'before',
+                                            'before_override',
+                                            'before_offset_minutes',
+                                            'proposal',
+                                            'after',
+                                            'after_override',
+                                            'after_offset_minutes',
+                                            'after_profile',
+                                            'review',
+                                            'requested'
+                                          ])
+                                            if (review.containsKey(key))
+                                              key: review[key],
+                                        }),
+                                        style: const TextStyle(
+                                            color:
+                                                CelestialColors.textSecondary,
+                                            fontFamily: 'monospace',
+                                            fontSize: 12,
+                                            height: 1.4))
+                                  ])),
+                          FilledButton(
+                              onPressed:
+                                  _busy || _pending ? null : _applyRevert,
+                              child: const Text('Apply restoration'))
+                        ]
+                      ]),
                     if (_busy)
                       AssistantWorking(
                           label: catalog == null

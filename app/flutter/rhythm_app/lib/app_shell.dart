@@ -14,6 +14,8 @@ import 'providers/hub_connection_provider.dart';
 import 'providers/room_page_provider.dart';
 import 'providers/server_sync_provider.dart';
 import 'screens/all_rooms_screen.dart';
+import 'screens/hubs/lighting_chat_screen.dart';
+import 'config/platform_context.dart';
 import 'screens/triage_screen.dart';
 import 'screens/server_disconnected_screen.dart';
 import 'screens/settings/automations_screen.dart';
@@ -740,6 +742,8 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
                         tabs: visibleTabs,
                         disabledTabs: disabledTabs,
                         onSelected: _handleTabSelected,
+                        onAssistant: !isVirtual && PlatformCtx.isMobile && context.read<PlatformCapabilities>().hasAccounts
+                            ? () => LightingChatScreen.show(context, source: AssistantEntry.gearMenu) : null,
                         onReportBug: () => unawaited(_showSupportReport()),
                       ),
                     ),
@@ -1355,6 +1359,7 @@ class _NavFanButton extends StatefulWidget {
     required this.disabledTabs,
     required this.onSelected,
     required this.onReportBug,
+    this.onAssistant,
   });
 
   final MainNavTab currentTab;
@@ -1362,6 +1367,7 @@ class _NavFanButton extends StatefulWidget {
   final Set<MainNavTab> disabledTabs;
   final ValueChanged<MainNavTab> onSelected;
   final VoidCallback onReportBug;
+  final VoidCallback? onAssistant;
 
   @override
   State<_NavFanButton> createState() => _NavFanButtonState();
@@ -1439,11 +1445,18 @@ class _NavFanButtonState extends State<_NavFanButton>
     // isn't one of the fanned destinations.
     final tabs =
         widget.tabs.where((t) => t != MainNavTab.home).toList(growable: false);
-    final itemCount = tabs.length + 1;
+    final itemCount = tabs.length + (widget.onAssistant == null ? 1 : 2);
     final fanItems = <Widget>[
       _buildReportBugFanItem(itemCount - 1),
       for (var i = 0; i < tabs.length; i++)
         _buildFanItem(tabs[i], itemCount - 2 - i),
+      if (widget.onAssistant case final open?)
+        _buildMenuItem(slotFromBottom: 0, outline: Icons.auto_awesome_outlined,
+            filled: Icons.auto_awesome, label: 'AI Assistant',
+            accent: const Color(0xFFB0A3FF), onTap: () {
+              _close();
+              open();
+            }),
     ];
 
     return Stack(

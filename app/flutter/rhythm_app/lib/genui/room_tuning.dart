@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
+import 'package:flutter/services.dart' show rootBundle;
 
 import 'package:a2ui_core/a2ui_core.dart';
 import 'package:a2ui_flutter/a2ui_flutter.dart';
-import 'package:json_schema_builder/json_schema_builder.dart' show Schema;
+import 'package:json_schema_builder/json_schema_builder.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../widgets/assistant_chat_widgets.dart';
@@ -14,18 +16,46 @@ const roomTuningCatalogId = 'https://rhythm.lighting/a2ui/catalog/v1.json';
 const roomTuningSettings = {'minimum_brightness', 'evening_brightness_width'};
 const reviewRoomTuningEvent = 'review_room_tuning';
 
-/// The fixed bindings a RoomTuning component must use. The Worker never
-/// writes the data model, so no other path can hold a value.
-const _bindings = {
-  'roomName': '/household/room_name',
-  'value': '/household/value',
-  'current': '/household/current',
-  'minimum': '/household/minimum',
-  'maximum': '/household/maximum',
-};
+late Map<String, dynamic> assistantControlCatalog;
+late Schema _surfaceSchema;
+Future<void>? _loadingCatalog;
+bool _catalogReady = false;
+Future<void> loadAssistantControlCatalog() {
+  if (_catalogReady) return Future.value();
+  return _loadingCatalog ??=
+      rootBundle.loadString('assets/assistant_controls.json').then((text) {
+    assistantControlCatalog = jsonDecode(text) as Map<String, dynamic>;
+    _surfaceSchema = Schema.fromMap(assistantControlCatalog);
+    _catalogReady = true;
+  }).whenComplete(() => _loadingCatalog = null);
+}
 
-final _surfaceId = RegExp(
-    r'^tuning-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$');
+/// Validate a hub-provided preview before constructing charts or a slider.
+Future<List<Map<String, dynamic>>> daySamples(Object? comparison) async {
+  await loadAssistantControlCatalog();
+  if (Schema.fromMap(assistantControlCatalog[r'$defs']['DayComparison'])
+      .validateSync(comparison)
+      .isNotEmpty) {
+    throw const FormatException(
+        'The hub returned an incomplete day comparison.');
+  }
+  final rows =
+      ((comparison as Map)['samples'] as List).cast<Map<String, dynamic>>();
+  var previous = -1.0;
+  for (final row in rows) {
+    final hour = (row['hour'] as num).toDouble();
+    if (!hour.isFinite || hour <= previous || hour >= 24) {
+      throw const FormatException('The simulated hours are out of order.');
+    }
+    previous = hour;
+  }
+  return rows;
+}
+
+bool validOutcome(Object? value) =>
+    Schema.fromMap(assistantControlCatalog[r'$defs']['Outcome'])
+        .validateSync(value)
+        .isEmpty;
 
 /// What the phone accepted from the Worker's messages.
 class RoomTuningRequest {
@@ -61,8 +91,11 @@ class RoomTuningSession {
   final void Function(RoomTuningChoice choice) onReview;
   final processor = MessageProcessor<ComponentImplementation>(
       catalogs: [roomTuningCatalog],
-      validationConfig: const ValidationConfig(
-          allowedMessages: ['createSurface', 'updateComponents', 'deleteSurface']));
+      validationConfig: const ValidationConfig(allowedMessages: [
+        'createSurface',
+        'updateComponents',
+        'deleteSurface'
+      ]));
   final _accepted = <String, RoomTuningRequest>{};
   final _seeded = <String, ({num current, num minimum, num maximum})>{};
   final _subscriptions = <Subscription>[];
@@ -74,111 +107,29 @@ class RoomTuningSession {
   /// contract's fixed RoomTuning surface for a room [knownRoom] accepts.
   /// Throws [FormatException] and leaves no surface behind otherwise.
   RoomTuningRequest accept(Object? messages, bool Function(String) knownRoom) {
+    if (_surfaceSchema.validateSync(messages).isNotEmpty) {
+      throw const FormatException('Unexpected surface');
+    }
+    final [create, update] = messages as List;
+    final id = create['createSurface']['surfaceId'] as String;
+    final body = update['updateComponents'];
+    final component = body['components'].single;
+    final target = component['target'] as String;
+    if (body['surfaceId'] != id ||
+        !knownRoom(target) ||
+        _accepted.containsKey(id)) {
+      throw const FormatException('Unexpected surface target');
+    }
+    final request = RoomTuningRequest(
+        id, target, component['setting'], component['suggested']);
     try {
       processor.processMessages(messages);
     } on A2uiError {
-      _dropUnaccepted(messages);
+      discard(id);
       throw const FormatException('Invalid surface messages');
     }
-    try {
-      final request = _validate(messages);
-      if (!knownRoom(request.target)) {
-        throw const FormatException('Unknown room');
-      }
-      _accepted[request.surfaceId] = request;
-      return request;
-    } on FormatException {
-      _dropUnaccepted(messages);
-      rethrow;
-    }
-  }
-
-  void _dropUnaccepted(Object? messages) {
-    final created = {
-      if (messages is List)
-        for (final m in messages)
-          if (m is Map && m['createSurface'] is Map)
-            m['createSurface']['surfaceId']
-    };
-    for (final id in created.whereType<String>()) {
-      if (!_accepted.containsKey(id) && processor.model.getSurface(id) != null) {
-        processor.model.deleteSurface(id);
-      }
-    }
-  }
-
-  static RoomTuningRequest _validate(Object? messages) {
-    bool keys(Object? map, Set<String> allowed, [Set<String>? required]) =>
-        map is Map &&
-        map.keys.every(allowed.contains) &&
-        (required ?? allowed).every(map.containsKey);
-    if (messages is! List || messages.length != 2) {
-      throw const FormatException('Unexpected messages');
-    }
-    final [create, update] = messages;
-    if (!keys(create, {'version', 'createSurface'}) ||
-        !keys(update, {'version', 'updateComponents'}) ||
-        (create as Map)['version'] != '1.0' ||
-        (update as Map)['version'] != '1.0') {
-      throw const FormatException('Unexpected envelope');
-    }
-    final surface = create['createSurface'], body = update['updateComponents'];
-    if (!keys(surface, {'surfaceId', 'catalogId'}) ||
-        !keys(body, {'surfaceId', 'components'})) {
-      throw const FormatException('Unexpected message body');
-    }
-    final id = (surface as Map)['surfaceId'];
-    final components = (body as Map)['components'];
-    if (id is! String ||
-        !_surfaceId.hasMatch(id) ||
-        surface['catalogId'] != roomTuningCatalogId ||
-        body['surfaceId'] != id ||
-        components is! List ||
-        components.length != 1) {
-      throw const FormatException('Unexpected surface');
-    }
-    final root = components.single;
-    if (!keys(root, {
-      'id',
-      'component',
-      'target',
-      'setting',
-      'suggested',
-      'onReview',
-      ..._bindings.keys
-    }, {
-      'id',
-      'component',
-      'target',
-      'setting',
-      'onReview',
-      ..._bindings.keys
-    })) {
-      throw const FormatException('Unexpected component');
-    }
-    root as Map;
-    final target = root['target'],
-        setting = root['setting'],
-        suggested = root['suggested'],
-        review = root['onReview'];
-    if (root['id'] != 'root' ||
-        root['component'] != 'RoomTuning' ||
-        target is! String ||
-        !RegExp(r'^r_[0-9a-f]{24}$').hasMatch(target) ||
-        !roomTuningSettings.contains(setting) ||
-        (suggested != null && suggested is! num) ||
-        review is! Map ||
-        review.length != 1 ||
-        review['event'] is! Map ||
-        (review['event'] as Map).length != 1 ||
-        review['event']['name'] != reviewRoomTuningEvent ||
-        _bindings.entries.any((b) {
-          final v = root[b.key];
-          return v is! Map || v.length != 1 || v['@path'] != b.value;
-        })) {
-      throw const FormatException('Unexpected component values');
-    }
-    return RoomTuningRequest(id, target, setting as String, suggested as num?);
+    _accepted[id] = request;
+    return request;
   }
 
   /// Seeds the household values read from the hub, then shows the surface.
@@ -267,7 +218,8 @@ final roomTuningCatalog = CatalogImplementation(
         'current': CommonSchemasV1.dynamicNumber,
         'minimum': CommonSchemasV1.dynamicNumber,
         'maximum': CommonSchemasV1.dynamicNumber,
-        'onReview': Schema.fromMap({r'$ref': r'common_types.json#/$defs/Action'}),
+        'onReview':
+            Schema.fromMap({r'$ref': r'common_types.json#/$defs/Action'}),
       }, required: [
         'target',
         'setting',
@@ -360,7 +312,9 @@ class RoomTuningCard extends StatelessWidget {
               ? 'The lowest level this room dims to in the evening and overnight. Warmth stays the same.'
               : 'Lower keeps the room bright later into the evening, then dims it faster. Warmth stays the same.',
           style: const TextStyle(
-              color: CelestialColors.textSecondary, fontSize: 13, height: 1.45)),
+              color: CelestialColors.textSecondary,
+              fontSize: 13,
+              height: 1.45)),
       const SizedBox(height: 12),
       Row(children: [
         Expanded(
@@ -375,9 +329,8 @@ class RoomTuningCard extends StatelessWidget {
           divisions: divisions > 0 ? divisions : null,
           label: _format(shown),
           semanticFormatterCallback: (v) => _format(snap(v).toDouble()),
-          onChanged: busy || onChanged == null
-              ? null
-              : (v) => onChanged!(snap(v))),
+          onChanged:
+              busy || onChanged == null ? null : (v) => onChanged!(snap(v))),
       Align(
           alignment: Alignment.centerLeft,
           child: FilledButton(

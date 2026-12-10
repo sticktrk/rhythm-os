@@ -824,6 +824,8 @@ pub fn clear_persisted_state_for_factory_reset(
     if let Some(storage) = &state.storage {
         storage.clear_factory_reset_state()?;
     }
+    state.assistant_change_history = None;
+    state.assistant_approvals = Default::default();
     crate::auth::clear_in_memory_auth(&mut state);
     Ok(())
 }

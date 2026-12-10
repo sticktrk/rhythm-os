@@ -106,7 +106,7 @@ extension EntitlementX on Entitlement {
         Entitlement.remoteAccess => 'Remote access tunnel',
         Entitlement.remoteMcp => 'Remote MCP',
         Entitlement.bulbProfileUpdates => 'Bulb profile updates',
-        Entitlement.lightingAssistant => 'Lighting assistant',
+        Entitlement.lightingAssistant => 'AI Assistant',
       };
 
   String get shortDescription => switch (this) {
@@ -128,7 +128,7 @@ extension EntitlementX on Entitlement {
         Entitlement.bulbProfileUpdates =>
           'Download approved bulb color profiles',
         Entitlement.lightingAssistant =>
-          'Use the lighting assistant in the app',
+          'Use AI Assistant in the app',
       };
 
   PlanTier get minimumTier => switch (this) {

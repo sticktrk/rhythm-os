@@ -81,7 +81,8 @@ class LightingProposal {
 
 class LightingChatHub {
   LightingChatHub(this.rooms, this.tools, this.call, this.close,
-      {this.canUndo = false, this.catalog = const {}, this.nodes = const []});
+      {this.contract, this.canUndo = false, this.catalog = const {}, this.nodes = const []});
+  final RhythmAssistantContract? contract;
   final bool canUndo;
   final Set<String> catalog;
   final List<RhythmTopologyNode> nodes;
@@ -217,39 +218,7 @@ class LightingChatHub {
     return null;
   }
 
-  // Keep numbered labels distinct from a lighting value after a room name.
-  static String _mentionWords(String text) => text
-      .toLowerCase()
-      .replaceAllMapped(RegExp(r'\(\s*(\d+)\s*\)|[^\p{L}\p{N}]', unicode: true),
-          (m) => m[1] == null ? ' ' : ' (${m[1]}) ')
-      .replaceAll(RegExp(r' +'), ' ')
-      .trim();
 
-  /// Match whole room names on the device. Claim longer names first so that
-  /// "main bedroom" does not also select a separate room called "bedroom".
-  List<RhythmTopologyNode> mentionedRooms(String message) {
-    var remaining = ' ${_mentionWords(message)} ';
-    final aliases = <String, Set<String>>{};
-    for (final room in rooms) {
-      for (final name in {
-        _mentionWords(_displayName(room)),
-        _mentionWords(roomLabel(room))
-      }) {
-        if (name.isNotEmpty) aliases.putIfAbsent(name, () => {}).add(room.id);
-      }
-    }
-    final names = aliases.keys.toList()
-      ..sort((a, b) => b.length.compareTo(a.length));
-    final found = <String>{};
-    for (final name in names) {
-      final phrase = ' $name ';
-      if (remaining.contains(phrase)) {
-        found.addAll(aliases[name]!);
-        remaining = remaining.replaceAll(phrase, ' ');
-      }
-    }
-    return rooms.where((room) => found.contains(room.id)).toList();
-  }
 }
 
 enum LightingChatAccessIssue implements Exception {
@@ -427,6 +396,7 @@ class LightingChatConnection {
       return LightingChatHub(topology.nodes.where((n) => n.isRoom).toList(),
           LightingProposal.supported.intersection(tools), call, close,
           canUndo: tools.contains('undo_room_trial'),
+          contract: contract,
           catalog: tools,
           nodes: topology.nodes);
     } catch (_) {

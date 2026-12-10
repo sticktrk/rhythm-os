@@ -230,7 +230,7 @@ pub struct BackupConfiguration {
 }
 
 fn default_light_breaker_enabled() -> bool {
-    false
+    true
 }
 
 impl Default for BackupConfiguration {

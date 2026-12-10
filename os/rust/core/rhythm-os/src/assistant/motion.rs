@@ -236,6 +236,7 @@ fn context(s: &AppState, t: &Target) -> Value {
     json!({
         "server_instance_id":s.server_instance_id,
         "sensor_id":t.sensor_id, "room_id":t.room_id,
+        "binding":super::devices::control_binding(s,&t.sensor_id,&NodeControlKind::Motion),
         "physical_room_id":s.topology.device_parent_room_id(&t.sensor_id),
         "integrations":integrations, "control_targets":targets(s,&t.sensor_id)
     })

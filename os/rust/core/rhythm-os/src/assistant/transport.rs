@@ -98,7 +98,12 @@ async fn execute(
         return approvals::apply(state, &caller, op, args).await;
     }
     let planned_at = current_epoch_ms();
-    let mut result = dispatch(state.clone(), op, args).await?;
+    let (op, mut result, owner_approval) = if name == "plan_revert_change" {
+        history::revert(state.clone(), &args["change_id"]).await?
+    } else {
+        let result = dispatch(state.clone(), op, args).await?;
+        (op, result, op.requires_owner_approval)
+    };
     if op.tier == OperationTier::Read && result["plan_id"].is_string() {
         let target = match op.id.as_str() {
             OP_PLAN_MOVE_DEVICE_ROOM => OP_APPLY_MOVE_DEVICE_ROOM_PLAN,
@@ -129,7 +134,15 @@ async fn execute(
             }
             result["operation"] = json!(apply.id);
             result["apply_arguments"] = Value::Object(arguments);
-            approvals::register(&state, caller, op, apply, &mut result, planned_at)?;
+            approvals::register(
+                &state,
+                caller,
+                op,
+                apply,
+                owner_approval,
+                &mut result,
+                planned_at,
+            )?;
         }
     }
     Ok(result)
@@ -311,6 +324,7 @@ pub(crate) async fn mcp(
         "tools/list" => {
             json!({"tools":operation_registry().iter().filter(|op|op.tier != OperationTier::OwnerOnly).map(|op|json!({
             "name":op.id,"description":op.description,"inputSchema":op.input_schema,
+            "_meta":{"rhythm/guidance":op.guidance_topics.iter().map(|id|format!("rhythm://hub/assistant/guidance/{id}")).collect::<Vec<_>>()},
             "annotations":{"readOnlyHint":op.tier==OperationTier::Read,"idempotentHint":op.tier==OperationTier::Read,
                 "destructiveHint":op.tier==OperationTier::PersistentChange,"openWorldHint":false},
         })).collect::<Vec<_>>()})
@@ -336,7 +350,13 @@ pub(crate) async fn mcp(
             }
         }
         "resources/list" => {
-            json!({"resources":[{"uri":CONTRACT_URI,"name":"Hub operation guidance","mimeType":"application/json"}]})
+            let mut resources = vec![
+                json!({"uri":CONTRACT_URI,"name":"Hub operation guidance","mimeType":"application/json"}),
+            ];
+            resources.extend(guidance::topics().iter().map(
+                |topic| json!({"uri":topic.uri,"name":topic.title,"mimeType":"application/json"}),
+            ));
+            json!({"resources":resources})
         }
         "resources/templates/list" => json!({"resourceTemplates":[]}),
         "resources/read" if params["uri"] == CONTRACT_URI => {
@@ -347,7 +367,15 @@ pub(crate) async fn mcp(
                 Err(_) => return rpc_error(id, -32603, "Contract unavailable"),
             }
         }
-        "resources/read" => return rpc_error(id, -32002, "Unknown resource"),
+        "resources/read" => {
+            let Some(topic) = guidance::topics()
+                .iter()
+                .find(|topic| params["uri"] == topic.uri)
+            else {
+                return rpc_error(id, -32002, "Unknown resource");
+            };
+            json!({"contents":[{"uri":topic.uri,"mimeType":"application/json","text":json!(topic).to_string()}]})
+        }
         _ => return rpc_error(id, -32601, "Method not found"),
     };
     Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()

@@ -445,6 +445,7 @@ pub struct AppState {
     pub assistant_automation_plans:
         std::collections::VecDeque<crate::assistant::automation::AutomationPlan>,
     /// Credential-bound previews, pending owner decisions and recent receipts.
+    pub assistant_change_history: Option<Vec<crate::assistant::history::Change>>,
     pub assistant_approvals: crate::assistant::approvals::PlanStore,
     /// Browser requests expire in memory. The registration is saved when its approved browser returns.
     pub assistant_connections: crate::auth::assistant_oauth::ConnectionStore,
@@ -1095,6 +1096,7 @@ impl Default for AppState {
             bulb_catalog: Default::default(),
             bulb_catalog_generation: 0,
             bulb_catalog_wake: Default::default(),
+            assistant_change_history: None,
             assistant_approvals: Default::default(),
             assistant_connections: Default::default(),
             assistant_transfers: Default::default(),
@@ -1908,8 +1910,14 @@ pub fn capture_tokio_runtime_handle(state: &SharedState) {
 /// Used for persistence — converts the engine's authoritative state
 /// into a serializable RoomManager without needing AppState.rooms.
 pub fn rooms_from_engine(runtime: &dyn RuntimeHandle) -> rhythm_core::room::RoomManager {
+    rooms_from_snapshots(runtime.engine_all_node_snapshots())
+}
+
+pub(crate) fn rooms_from_snapshots(
+    snapshots: impl IntoIterator<Item = rhythm_core::NodeSnapshot>,
+) -> rhythm_core::room::RoomManager {
     let mut rooms = rhythm_core::room::RoomManager::new();
-    for snap in runtime.engine_all_node_snapshots() {
+    for snap in snapshots {
         if crate::topology::is_internal_light_node_id(&snap.id) {
             continue;
         }

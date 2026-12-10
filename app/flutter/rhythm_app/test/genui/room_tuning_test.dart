@@ -43,6 +43,8 @@ List<Map<String, dynamic>> _messages(
     ];
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  setUpAll(loadAssistantControlCatalog);
   late RoomTuningSession session;
   late List<RoomTuningChoice> reviews;
   setUp(() {
@@ -66,21 +68,20 @@ void main() {
         throwsA(isA<A2uiValidationError>()));
   });
 
-  test('a rejected payload leaves no surface behind', () {
+  test('a rejected payload leaves no surface behind', () async {
     final messages = _messages();
     (messages[0]['createSurface'] as Map)['dataModel'] = {
       'household': {'value': 2}
     };
-    expect(() => session.accept(messages, (_) => true),
-        throwsFormatException);
+    expect(() => session.accept(messages, (_) => true), throwsFormatException);
     expect(session.processor.model.allSurfaces, isEmpty);
-    expect(() => session.accept(_messages(), (_) => false),
-        throwsFormatException);
+    expect(
+        () => session.accept(_messages(), (_) => false), throwsFormatException);
     expect(session.processor.model.allSurfaces, isEmpty);
   });
 
-  Future<void> pump(WidgetTester t, {bool busy = false}) => t.pumpWidget(
-      MaterialApp(
+  Future<void> pump(WidgetTester t, {bool busy = false}) =>
+      t.pumpWidget(MaterialApp(
           home: Scaffold(
               body: ListView(children: [
         RoomTuningScope(
@@ -111,8 +112,9 @@ void main() {
         (target: _ref, setting: 'evening_brightness_width', value: 1.2));
   });
 
-  test('a suggestion is clamped into the hub bounds and the room floor is whole',
-      () {
+  test(
+      'a suggestion is clamped into the hub bounds and the room floor is whole',
+      () async {
     session.seed(
         session.accept(_messages(setting: 'minimum_brightness', suggested: 90),
             (_) => true),

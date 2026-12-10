@@ -20,6 +20,7 @@ import 'package:rhythm_app/screens/settings/automations_screen.dart';
 import 'package:rhythm_app/screens/settings/light_screen.dart';
 import 'package:rhythm_app/screens/settings/settings_screen.dart';
 import 'package:rhythm_app/services/hue/hue_service_locator.dart';
+import 'package:rhythm_app/services/virtual_experience_service.dart';
 import 'package:rhythm_app/widgets/hub_connection_loading_screen.dart';
 import 'package:rhythm_core/rhythm_core.dart';
 import 'package:rhythm_sdk/rhythm_sdk.dart';
@@ -410,6 +411,7 @@ Future<void> _pumpAppShell(
   MockRhythmApi? api,
   Size surfaceSize = const Size(390, 844),
   bool tickerModeEnabled = false,
+  bool hasAccounts = true,
 }) async {
   await tester.binding.setSurfaceSize(surfaceSize);
 
@@ -420,8 +422,8 @@ Future<void> _pumpAppShell(
           create: (_) => ConfigModel(),
         ),
         Provider<PlatformCapabilities>.value(
-          value: const PlatformCapabilities(
-            hasAccounts: true,
+          value: PlatformCapabilities(
+            hasAccounts: hasAccounts,
             hasHubPairing: true,
             hasLocationSetup: true,
             autoImportsRooms: false,
@@ -530,7 +532,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 400));
     expect(find.text('FREE DURING PREVIEW'), findsOneWidget);
     expect(find.text('Connect your Rhythm account'), findsOneWidget);
-    expect(find.text('Lighting assistant'), findsOneWidget);
+    expect(find.text('AI Assistant'), findsOneWidget);
     expect(find.text('Remote access tunnel'), findsOneWidget);
   });
 
@@ -1176,6 +1178,7 @@ void main() {
     expect(reportBugTop, lessThan(scheduleTop));
     expect(scheduleTop, lessThan(lightingTop));
     expect(lightingTop, lessThan(settingsTop));
+    expect(settingsTop, lessThan(tester.getTopLeft(find.text('AI Assistant')).dy));
 
     await tester.tap(find.text('Report / Request'));
     await tester.pump();
@@ -1186,6 +1189,68 @@ void main() {
     );
     expect(find.text('What went wrong? (optional)'), findsOneWidget);
     expect(find.text('Feature'), findsOneWidget);
+  });
+
+  group('AI Assistant fan item', () {
+    Future<void> pumpRooms(WidgetTester tester,
+        {bool hasAccounts = true, Size size = const Size(390, 844)}) async {
+      final roomProvider = RoomProvider();
+      await _seedRoom(roomProvider);
+      final homeProvider = _FakeHomeProvider([_serverHub()]);
+      final connection = _TestRhythmConnection(
+        initialState: RhythmConnectionState.connected,
+      );
+      final serverSync = ServerSyncProvider(
+        connection: connection,
+        roomProvider: roomProvider,
+        homeProvider: homeProvider,
+      );
+      addTearDown(roomProvider.dispose);
+      addTearDown(serverSync.dispose);
+      addTearDown(connection.dispose);
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      await _pumpAppShell(
+        tester,
+        roomProvider: roomProvider,
+        homeProvider: homeProvider,
+        serverSync: serverSync,
+        hasAccounts: hasAccounts,
+        surfaceSize: size,
+      );
+      _emitSyncedHello(connection, withKitchen: true);
+      await tester.pump(const Duration(milliseconds: 10));
+      await _openNavigationFan(tester);
+      await tester.pump(const Duration(milliseconds: 300));
+    }
+
+    testWidgets('signed out, it opens sign-in before the assistant',
+        (tester) async {
+      // The sign-in sheet's buttons need more than a phone width in test fonts.
+      await pumpRooms(tester, size: const Size(600, 1000));
+      expect(find.text('Sign In'), findsNothing);
+      await tester.tap(find.text('AI Assistant'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+
+      expect(find.text('Sign In'), findsWidgets);
+    });
+
+    testWidgets('it is absent without accounts', (tester) async {
+      await pumpRooms(tester, hasAccounts: false);
+
+      expect(find.text('Settings'), findsOneWidget);
+      expect(find.text('AI Assistant'), findsNothing);
+    });
+
+    testWidgets('it is absent in the Virtual Experience', (tester) async {
+      VirtualExperienceService.instance.enter();
+      addTearDown(VirtualExperienceService.instance.exit);
+      await pumpRooms(tester);
+
+      expect(find.text('Settings'), findsOneWidget);
+      expect(find.text('AI Assistant'), findsNothing);
+    });
   });
 
   testWidgets('app resume restores controls from an ordinary hello',

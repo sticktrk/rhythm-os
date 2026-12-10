@@ -114,6 +114,17 @@ impl TimerSetting {
     }
 }
 
+fn valid_hours(hours: impl Iterator<Item = f32>) -> bool {
+    let mut previous = -1.;
+    for hour in hours {
+        if !(0.0..=24.).contains(&hour) || hour <= previous {
+            return false;
+        }
+        previous = hour;
+    }
+    previous >= 0.
+}
+
 /// Complete light profile configuration — the full JSON-serializable config.
 ///
 /// A profile combines a curve shape with output ranges and timer settings.
@@ -172,6 +183,96 @@ fn default_auto() -> TimerSetting {
 }
 
 impl LightProfileConfig {
+    /// Validate the complete effective document before preview or persistence.
+    /// Previously saved documents remain readable so that they can be repaired.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.id.trim().is_empty() || self.name.trim().is_empty() {
+            return Err("A profile needs an ID and a name.");
+        }
+        if !(1..=100).contains(&self.min_brightness)
+            || !(self.min_brightness..=100).contains(&self.max_brightness)
+        {
+            return Err("Brightness bounds must be ordered percentages from 1 to 100.");
+        }
+        // Zero bounds mean brightness-only output. The Low Glow editor saves a
+        // constant level this way when the resident sets brightness but no color.
+        let no_kelvin = self.min_color_temp == 0
+            && self.max_color_temp == 0
+            && (matches!(
+                self.curve,
+                LightCurveShape::InheritActive | LightCurveShape::Constant { .. }
+            ) || self.curve.is_direct_color());
+        if !no_kelvin
+            && (!(500..=25000).contains(&self.min_color_temp)
+                || !(self.min_color_temp..=25000).contains(&self.max_color_temp))
+        {
+            return Err(
+                "Color temperature bounds must be ordered values from 500 to 25000 Kelvin.",
+            );
+        }
+        if self.max_dim_steps == 0 {
+            return Err("A profile needs at least one dimming step.");
+        }
+        match &self.curve {
+            LightCurveShape::SuperGaussian {
+                width_left_bri,
+                width_right_bri,
+                width_left_cct,
+                width_right_cct,
+                shape_p,
+                ..
+            } => {
+                if [
+                    width_left_bri,
+                    width_right_bri,
+                    width_left_cct,
+                    width_right_cct,
+                ]
+                .into_iter()
+                .any(|v| !(0.2..=2.).contains(v))
+                    || !(2.0..=10.).contains(shape_p)
+                {
+                    return Err("Curve widths must be 0.2–2 and flatness must be 2–10.");
+                }
+            }
+            LightCurveShape::Constant {
+                brightness,
+                color_temp,
+                ..
+            } => {
+                if !(0.0..=1.).contains(brightness) || !(0.0..=1.).contains(color_temp) {
+                    return Err("Constant curve values must be between 0 and 1.");
+                }
+            }
+            LightCurveShape::Palette { keyframes } => {
+                if !valid_hours(keyframes.iter().map(|keyframe| keyframe.hour)) {
+                    return Err("Palette hours must increase from 0 to 24.");
+                }
+            }
+            LightCurveShape::InheritActive => {}
+        }
+        if let Some(color) = self.curve.direct_color() {
+            if !(0.0..=1.0).contains(&color.xy.x)
+                || !(0.0..=1.0).contains(&color.xy.y)
+                || color.xy.x + color.xy.y > 1.001
+            {
+                return Err("Direct color must use valid xy chromaticity coordinates.");
+            }
+        }
+        for timer in [
+            &self.fade_ms,
+            &self.motion_timeout_secs,
+            &self.rhythm_interval_secs,
+        ] {
+            if let TimerSetting::Scheduled { breakpoints } = timer {
+                if !valid_hours(breakpoints.iter().map(|point| point.hour)) {
+                    return Err("Timer breakpoint hours must increase from 0 to 24.");
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Round every customer-editable floating value to the supported config
     /// precision. Integer ranges and timer values are already exact.
     pub fn normalize_float_precision(&mut self) {
@@ -295,6 +396,38 @@ mod tests {
             motion_timeout_secs: TimerSetting::Auto,
             rhythm_interval_secs: TimerSetting::Auto,
         }
+    }
+
+    #[test]
+    fn brightness_only_constant_profile_is_valid() {
+        // The shape the app saves for a custom Low Glow brightness.
+        let glow = LightProfileConfig {
+            curve: LightCurveShape::Constant {
+                brightness: 1.0,
+                color_temp: 0.0,
+                direct_color: None,
+            },
+            min_brightness: 15,
+            max_brightness: 15,
+            min_color_temp: 0,
+            max_color_temp: 0,
+            ..test_config()
+        };
+        assert_eq!(glow.validate(), Ok(()));
+
+        // A curve that follows the day still needs real Kelvin bounds.
+        let adaptive = LightProfileConfig {
+            min_color_temp: 0,
+            max_color_temp: 0,
+            ..test_config()
+        };
+        assert!(adaptive.validate().is_err());
+        let reversed = LightProfileConfig {
+            min_color_temp: 4000,
+            max_color_temp: 2000,
+            ..glow
+        };
+        assert!(reversed.validate().is_err());
     }
 
     #[test]

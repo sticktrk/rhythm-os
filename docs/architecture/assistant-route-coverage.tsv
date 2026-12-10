@@ -147,7 +147,7 @@ shared	PUT	/api/nodes/brightness	operation	adjust_room_brightness
 shared	PUT	/api/nodes/color	operation	set_room_color
 shared	PUT	/api/nodes/curve	operation	step_room_curve
 shared	PUT	/api/nodes/motion-activation	operation	plan_node_preferences_edit
-shared	PUT	/api/nodes/offset	operation	set_room_offset
+shared	PUT	/api/nodes/offset	operation	plan_room_offset
 shared	PUT	/api/nodes/preferences	operation	plan_node_preferences_edit
 shared	PUT	/api/nodes/profile-overrides	operation	plan_node_preferences_edit
 shared	GET	/api/nodes/state	operation	read_lighting_state

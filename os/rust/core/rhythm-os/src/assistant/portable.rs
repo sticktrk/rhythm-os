@@ -267,6 +267,7 @@ pub(super) fn call(state: &SharedState, id: &str, args: Value) -> Result<Value> 
             };
             rhythm_core::normalize_builtin_state_profile_config(&mut updated);
             updated.normalize_float_precision();
+            updated.validate().map_err(|_| invalid())?;
             let updated =
                 commands::light_profile_config_resource(&updated).map_err(|_| unavailable())?;
             (
