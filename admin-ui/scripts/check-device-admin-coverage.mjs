@@ -22,6 +22,7 @@ const explicitExemptions = new Set([
   'POST api/auth/agent-tokens',
   'DELETE api/auth/agent-tokens/{}',
   'POST api/auth/assistant-clients',
+  'POST api/auth/lighting-chat-token',
   // The enrolled owner phone reviews and decides pending assistant connections.
   'GET api/assistant/connections',
   'POST api/assistant/connections/{}',
