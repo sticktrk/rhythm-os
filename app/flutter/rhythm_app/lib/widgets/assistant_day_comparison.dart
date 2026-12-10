@@ -42,7 +42,8 @@ class _AssistantDayComparisonState extends State<AssistantDayComparison> {
     final index = (_selected ?? rows.indexWhere((s) => s['hour'] >= 18))
         .clamp(0, rows.length - 1);
     final sample = rows[index];
-    final current = sample['before'];
+    // Read-only mode plots only the configured (`after`) series.
+    final current = sample['after'];
     final unit = _warmth ? ' K' : '%';
     final key = _warmth ? 'kelvin' : 'brightness';
     final theme = Theme.of(context);

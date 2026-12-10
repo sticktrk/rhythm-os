@@ -61,7 +61,7 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
   final _outcomes =
       <int, ({String kind, AgentTarget target, CustomerAction data})>{};
   List<CustomerAction>? _changes;
-  CustomerAction? _revert;
+  ({CustomerAction change, CustomerAction review})? _revert;
   ({String roomId, String trialId, num? offset})? _trial;
   bool _busy = false;
   bool _designingScene = false;
@@ -141,7 +141,7 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
   Future<void> _open({bool renewSession = false}) async {
     if ((renewSession || widget.client.session == null) &&
         !await widget.client.openSession()) {
-      _add('Reopen lighting chat to reconnect to the assistant.');
+      _add('Reopen AI Assistant to reconnect.');
       return;
     }
     if (!_live) return;
@@ -800,11 +800,11 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
           throw const FormatException(
               'The original change can no longer be reverted.');
         }
-        setState(() => _revert = review);
+        setState(() => _revert = (change: change, review: review));
       });
 
   Future<void> _applyRevert() => _run(() async {
-        final review = _revert!;
+        final review = _revert!.review;
         setState(() => _revert = null);
         final result = await widget.hub.call(review['operation'], {
           if (review['apply_arguments'] is Map)
@@ -1179,6 +1179,18 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
     return words.isEmpty ? words : words[0].toUpperCase() + words.substring(1);
   }
 
+  /// One plain sentence saying what an undo puts back.
+  String _revertSummary(CustomerAction change, HomeAgentCatalog? catalog) {
+    final what =
+        '“${_operation(change['operation']?.toString() ?? 'Change')}”';
+    return switch (change['room_id']) {
+      final String room =>
+        'Puts ${catalog?.nameFor(room) ?? 'this room'} back to how it was '
+            'before $what.',
+      _ => 'Puts things back to how they were before $what.',
+    };
+  }
+
   Color _statusColor(String status) => switch (status) {
         'observed' || 'acknowledged' || 'verified' => const Color(0xFF22C55E),
         'claimed' ||
@@ -1454,25 +1466,51 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
                                           : () => _reviewRevert(change),
                                       child: const Text('Review undo'))
                                   : null),
-                        if (_revert case final review?) ...[
+                        if (_revert case (:final change, :final review)?) ...[
                           const Divider(),
                           const Text('Restore previous settings'),
-                          SelectableText(
-                              const JsonEncoder.withIndent('  ').convert({
-                            for (final key in [
-                              'before',
-                              'before_override',
-                              'before_offset_minutes',
-                              'proposal',
-                              'after',
-                              'after_override',
-                              'after_offset_minutes',
-                              'after_profile',
-                              'review',
-                              'requested'
-                            ])
-                              if (review.containsKey(key)) key: review[key],
-                          })),
+                          Text(_revertSummary(change, catalog)),
+                          Theme(
+                              data: Theme.of(context)
+                                  .copyWith(dividerColor: Colors.transparent),
+                              child: ExpansionTile(
+                                  tilePadding: EdgeInsets.zero,
+                                  childrenPadding:
+                                      const EdgeInsets.only(bottom: 8),
+                                  expandedAlignment: Alignment.centerLeft,
+                                  iconColor: CelestialColors.accentBlue,
+                                  collapsedIconColor:
+                                      CelestialColors.textSecondary,
+                                  title: Text('Review exact changes',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .labelLarge),
+                                  children: [
+                                    SelectableText(
+                                        const JsonEncoder.withIndent('  ')
+                                            .convert({
+                                          for (final key in [
+                                            'before',
+                                            'before_override',
+                                            'before_offset_minutes',
+                                            'proposal',
+                                            'after',
+                                            'after_override',
+                                            'after_offset_minutes',
+                                            'after_profile',
+                                            'review',
+                                            'requested'
+                                          ])
+                                            if (review.containsKey(key))
+                                              key: review[key],
+                                        }),
+                                        style: const TextStyle(
+                                            color:
+                                                CelestialColors.textSecondary,
+                                            fontFamily: 'monospace',
+                                            fontSize: 12,
+                                            height: 1.4))
+                                  ])),
                           FilledButton(
                               onPressed:
                                   _busy || _pending ? null : _applyRevert,

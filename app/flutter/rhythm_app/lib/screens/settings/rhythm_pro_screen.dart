@@ -72,7 +72,7 @@ class RhythmProScreen extends StatelessWidget {
                           : 'Connect your Rhythm account',
                       subtitle: signedIn
                           ? user.email ?? 'Signed in'
-                          : 'Sign in to use lighting chat and remote access.',
+                          : 'Sign in to use AI Assistant and remote access.',
                       showChevron: !signedIn && FeatureFlags.auxSignIn,
                       onTap: !signedIn && FeatureFlags.auxSignIn
                           ? () => SignInModal.show(context)

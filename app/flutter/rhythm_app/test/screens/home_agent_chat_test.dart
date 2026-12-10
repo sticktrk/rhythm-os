@@ -1456,6 +1456,116 @@ void main() {
     expect(find.text('One hour earlier'), findsNothing);
   });
 
+  group('change history', () {
+    const apply = 'apply_room_time_offset';
+    late CustomerAction review;
+    void historyHub(
+        {Set<String> catalog = const {
+          'read_change_history',
+          'plan_revert_change',
+          apply
+        }}) {
+      review = {
+        'plan_id': 'undo-plan',
+        'reverts_change_id': 'change-1',
+        'server_instance_id': 'fixture',
+        'operation': apply,
+        'apply_arguments': {'plan_id': 'undo-plan'},
+        'before_offset_minutes': 45,
+        'after_offset_minutes': 0
+      };
+      hub = LightingChatHub(rooms, {'adjust_room_brightness'},
+          (op, args) async {
+        calls.add((op, args));
+        return switch (op) {
+          'read_change_history' => {
+              'changes': [
+                {
+                  'change_id': 'change-1',
+                  'operation': apply,
+                  'room_id': 'a',
+                  'can_revert': true
+                }
+              ]
+            },
+          'plan_revert_change' => review,
+          apply => {
+              'plan_id': 'undo-plan',
+              'server_instance_id': 'fixture',
+              'operation': apply,
+              'status': 'applied'
+            },
+          _ => throw StateError(op)
+        };
+      }, () {}, catalog: catalog);
+    }
+
+    Future<void> reviewUndo(WidgetTester t) async {
+      await open(t);
+      await t.tap(find.byTooltip('More options'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Change history'));
+      await t.pumpAndSettle();
+      expect(find.text('Room time offset'), findsOneWidget);
+      await t.tap(find.text('Review undo'));
+      await t.pumpAndSettle();
+    }
+
+    testWidgets(
+        'an undo is reviewed in plain words before one confirmed restoration',
+        (t) async {
+      historyHub();
+      await reviewUndo(t);
+      expect(
+          find.text('Puts Kitchen back to how it was before “Room time offset”.'),
+          findsOneWidget);
+      final json = find.byWidgetPredicate((w) =>
+          w is SelectableText &&
+          (w.data?.contains('"before_offset_minutes": 45') ?? false));
+      expect(json, findsNothing);
+      // Lift the review above the composer before expanding it.
+      await t.drag(find.byType(ListView), const Offset(0, -300));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Review exact changes'));
+      await t.pumpAndSettle();
+      expect(json, findsOneWidget);
+      await t.drag(find.byType(ListView), const Offset(0, -300));
+      await t.pumpAndSettle();
+      await t.tap(find.text('Apply restoration'));
+      await t.pumpAndSettle();
+      expect(calls.where((c) => c.$1 == apply).single.$2,
+          {'plan_id': 'undo-plan', 'confirmed': true});
+      expect(find.text('The hub restored the previous settings.'),
+          findsOneWidget);
+    });
+
+    for (final (key, value) in [
+      ('reverts_change_id', 'change-2'),
+      ('server_instance_id', 'another-hub')
+    ]) {
+      testWidgets('a revert review with a different $key is rejected',
+          (t) async {
+        historyHub();
+        review[key] = value;
+        await reviewUndo(t);
+        expect(calls.where((c) => c.$1 == 'plan_revert_change'), hasLength(1));
+        expect(find.text('Restore previous settings'), findsNothing);
+        expect(find.text('Apply restoration'), findsNothing);
+        expect(calls.where((c) => c.$1 == apply), isEmpty);
+      });
+    }
+
+    testWidgets('change history is not offered without hub support',
+        (t) async {
+      historyHub(catalog: {'read_change_history', apply});
+      await open(t);
+      await t.tap(find.byTooltip('More options'));
+      await t.pumpAndSettle();
+      expect(find.text('Refresh progress'), findsOneWidget);
+      expect(find.text('Change history'), findsNothing);
+    });
+  });
+
   test('invalid hour order cannot create a misleading comparison', () async {
     final point = {'brightness': 40, 'kelvin': 2700};
     await expectLater(

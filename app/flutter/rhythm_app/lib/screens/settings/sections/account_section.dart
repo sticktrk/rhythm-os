@@ -14,8 +14,12 @@ import '../dialogs/sign_in_modal.dart';
 /// Account section showing sign-in card or profile info.
 class AccountSection extends StatelessWidget {
   final AuthUser? user;
+  final CustomerAssistantService? Function() assistant;
 
-  const AccountSection({super.key, this.user});
+  const AccountSection(
+      {super.key,
+      this.user,
+      this.assistant = CustomerAssistantService.signedIn});
 
   @override
   Widget build(BuildContext context) {
@@ -23,19 +27,22 @@ class AccountSection extends StatelessWidget {
     final isSignedIn = user != null && !user!.isAnonymous;
     final isAnonymous = user != null && user!.isAnonymous;
     final home = isSignedIn ? context.watch<HomeProvider?>()?.currentHome : null;
+    final owner = home != null && home.ownerId == user!.id;
+    // Any member can end a support grant; only the owner removes members.
+    final member = owner || (home?.memberIds.contains(user!.id) ?? false);
     final rows = <Widget>[
-      if (isSignedIn && home != null && home.ownerId == user!.id) ...[
+      if (owner)
         SettingsRow(
             icon: Icons.person_remove_outlined,
             label: 'Remove household member',
             onTap: () =>
                 _manageAccess(context, home.id, home.name, member: true)),
+      if (member)
         SettingsRow(
             icon: Icons.key_off_outlined,
             label: 'Revoke support access',
             onTap: () =>
-                _manageAccess(context, home.id, home.name, member: false)),
-      ],
+                _manageAccess(context, home!.id, home.name, member: false)),
       // Profile (email) is shown inside App Settings, not here — top-of-Settings
       // only surfaces a sign-in call to action while signed out.
       if (FeatureFlags.auxSignIn && !isSignedIn)
@@ -88,7 +95,7 @@ class AccountSection extends StatelessWidget {
   Future<void> _manageAccess(
       BuildContext context, String homeId, String homeName,
       {required bool member}) async {
-    final service = CustomerAssistantService.signedIn();
+    final service = assistant();
     if (service == null) return;
     bool current() =>
         context.mounted &&
@@ -96,6 +103,7 @@ class AccountSection extends StatelessWidget {
         context.read<HomeProvider>().currentHome?.id == homeId;
     final title = member ? 'Remove household member' : 'Revoke support access';
     String result;
+    String? credentials;
     try {
       final list = await service.call(
           member ? 'list_home_members' : 'list_home_hubs', {'home_id': homeId});
@@ -154,10 +162,27 @@ class AccountSection extends StatelessWidget {
       result = receipt['status'] == 'applied'
           ? (member ? 'Member removed.' : 'Support access revoked.')
           : 'Check the current access before trying again.';
+      // A removed member's phone can still hold a hub credential.
+      if (receipt['next_step'] case {'instructions': final String steps}
+          when receipt['status'] == 'applied') {
+        credentials = steps;
+      }
     } catch (_) {
       result = 'The account service could not verify this change.';
     }
-    if (context.mounted && current()) {
+    if (!context.mounted || !current()) return;
+    if (credentials != null) {
+      await showDialog<void>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+                  title: Text(result),
+                  content: Text(credentials!),
+                  actions: [
+                    TextButton(
+                        onPressed: () => Navigator.pop(ctx),
+                        child: const Text('OK'))
+                  ]));
+    } else {
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text(result)));
     }
