@@ -103,6 +103,19 @@ fi
 ANDROID_DIR="$FLUTTER_APP/android"
 APP_DIR="$ANDROID_DIR/app"
 
+# Flutter supplies the ignored Gradle wrapper on first build. A checked-in
+# scaffold already contains the native channels, permissions and build settings.
+if [[ "$FORCE" == false && "$APP_ID" == "lighting.rhythm.app" && "$APP_LABEL" == "Rhythm Lighting" &&
+      "$FLUTTER_ORG" == "lighting.rhythm" && -f "$APP_DIR/build.gradle.kts" &&
+      -f "$ANDROID_DIR/settings.gradle.kts" && -f "$APP_DIR/src/main/AndroidManifest.xml" &&
+      -f "$APP_DIR/src/main/kotlin/lighting/rhythm/app/MainActivity.kt" ]]; then
+    if [[ "$RUN_PUB" == true ]]; then
+        (cd "$FLUTTER_APP" && "$FLUTTER_CMD" pub get)
+    fi
+    echo "Android scaffold is ready."
+    exit 0
+fi
+
 needs_flutter_create() {
     [ ! -d "$ANDROID_DIR" ] && return 0
     [ ! -f "$APP_DIR/build.gradle.kts" ] && return 0
@@ -144,7 +157,6 @@ import java.util.Properties
 
 plugins {
     id("com.android.application")
-    id("kotlin-android")
     id("dev.flutter.flutter-gradle-plugin")
 }
 
@@ -171,10 +183,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = JavaVersion.VERSION_17.toString()
-    }
-
     defaultConfig {
         applicationId = "$APP_ID"
         minSdk = flutter.minSdkVersion
@@ -198,6 +206,12 @@ android {
         release {
             signingConfig = signingConfigs.getByName(if (hasReleaseKeystore) "release" else "debug")
         }
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
     }
 }
 
