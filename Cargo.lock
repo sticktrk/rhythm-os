@@ -1993,6 +1993,7 @@ dependencies = [
  "rhythm-ble",
  "rhythm-core",
  "rhythm-devices",
+ "rhythm-hue-model",
  "rhythm-os",
  "serde",
  "serde_json",
@@ -2001,6 +2002,10 @@ dependencies = [
  "tracing",
  "uuid",
 ]
+
+[[package]]
+name = "rhythm-hue-model"
+version = "0.6.671-beta"
 
 [[package]]
 name = "rhythm-linux-appliance"
@@ -2178,7 +2183,7 @@ version = "0.1.0"
 dependencies = [
  "flutter_rust_bridge",
  "rhythm-core",
- "rhythm-hue",
+ "rhythm-hue-model",
  "rhythm-profile",
 ]
 

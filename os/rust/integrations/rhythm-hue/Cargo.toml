@@ -27,6 +27,7 @@ name = "scenario_native_scenes"
 required-features = ["test-support"]
 
 [dependencies]
+rhythm-hue-model = { path = "model" }
 rhythm-core = { path = "../../core/rhythm-core" }
 rhythm-devices = { path = "../../core/rhythm-devices" }
 rhythm-os = { path = "../../core/rhythm-os" }

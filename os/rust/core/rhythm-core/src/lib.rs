@@ -27,6 +27,7 @@
 pub mod actions;
 pub mod adaptive;
 pub mod color;
+#[cfg(not(target_family = "wasm"))]
 pub mod composite_controller;
 pub mod config;
 pub mod controller;
@@ -37,8 +38,10 @@ pub mod light_profile;
 pub mod lighting;
 pub mod midpoint;
 pub mod persistence;
+#[cfg(not(target_family = "wasm"))]
 pub mod primitives;
 pub mod room;
+#[cfg(not(target_family = "wasm"))]
 pub mod runtime;
 pub mod solar;
 #[cfg(any(test, feature = "test-support"))]
@@ -79,6 +82,7 @@ pub use midpoint::MidpointValue;
 pub use persistence::{
     NoOpPersistenceProvider, PersistenceError, PersistenceProvider, PersistenceResult,
 };
+#[cfg(not(target_family = "wasm"))]
 pub use primitives::{crossed_solar_midnight, PeriodicTickResult, RhythmEngine};
 pub use room::{
     default_mode_configs, default_mode_transition_configs, normalize_mode_transition_configs,
@@ -98,6 +102,7 @@ pub use steps::{CurveBoundaries, StepAction, StepResult};
 pub use timezone::{default_timezone, lookup_timezone, Timezone, DEFAULT_TIMEZONE};
 
 // Runtime re-exports
+#[cfg(not(target_family = "wasm"))]
 pub use runtime::{
     button_action_from_runtime_input, core_lighting_command_from_runtime,
     runtime_input_from_button_action, runtime_lighting_command_from_core,
@@ -109,14 +114,16 @@ pub use runtime::{
     StorageResult, TimeProvider, ZhaEventArgs,
 };
 
-#[cfg(feature = "serde")]
+#[cfg(all(feature = "serde", not(target_family = "wasm")))]
 pub use runtime::{DeviceType, HubRegistry};
 
+#[cfg(not(target_family = "wasm"))]
 pub use composite_controller::{
     CompositeController, HubDispatchKind, HubDispatchMetadata, HubDispatchOutcome,
     HubDispatchOutcomeListener, HubDispatchPolicy, HubDispatchQueued, HubDispatchQueuedListener,
     HubDispatchStatus, HubDispatchTimeoutScope, HubRateLimit,
 };
+#[cfg(not(target_family = "wasm"))]
 pub use runtime::{SystemTimeProvider, ThreadScheduler};
 #[cfg(any(test, feature = "test-support"))]
 pub use spy_controller::SpyLightController;
