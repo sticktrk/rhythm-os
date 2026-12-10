@@ -109,6 +109,10 @@ fn shared_routes() -> Router<SharedState> {
         )
         .route("/api/auth/agent-tokens/:id", delete(revoke_agent_token))
         .route(
+            crate::auth::LIGHTING_CHAT_TOKEN_PATH,
+            post(issue_lighting_chat_token).delete(revoke_lighting_chat_token),
+        )
+        .route(
             crate::assistant::MCP_PATH,
             post(crate::assistant::transport::mcp),
         )
@@ -446,6 +450,9 @@ async fn list_agent_tokens(
                 .filter(|token| !clients.iter().any(|c| c.id == token.id))
                 .map(|token| serde_json::json!({"id":token.id,"kind":"bearer","unattended_changes":token.unattended_changes})),
         )
+        .chain(s.api_auth.lighting_chat_tokens.iter().map(|token| {
+            serde_json::json!({"id":token.id,"kind":"lighting_chat","destination":"Rhythm lighting chat","unattended_changes":false})
+        }))
         .collect();
     (
         [("cache-control", "no-store")],
@@ -485,6 +492,30 @@ async fn revoke_agent_token(
 ) -> ApiResponse {
     run_blocking(move || {
         crate::auth::manage_agent_token(&state, info.map(|Extension(i)| i), Some(&id), false)
+    })
+    .await
+}
+
+async fn issue_lighting_chat_token(
+    State(state): State<SharedState>,
+    info: Option<Extension<crate::auth::ApiAuthRequestInfo>>,
+) -> Response {
+    (
+        [("cache-control", "no-store")],
+        run_blocking(move || {
+            crate::auth::issue_lighting_chat_token(&state, info.map(|Extension(i)| i))
+        })
+        .await,
+    )
+        .into_response()
+}
+
+async fn revoke_lighting_chat_token(
+    State(state): State<SharedState>,
+    token: Option<Extension<crate::auth::VerifiedApiToken>>,
+) -> ApiResponse {
+    run_blocking(move || {
+        crate::auth::revoke_lighting_chat_token(&state, token.map(|Extension(t)| t))
     })
     .await
 }

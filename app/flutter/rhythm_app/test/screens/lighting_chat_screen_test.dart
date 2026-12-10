@@ -6,15 +6,17 @@ import 'package:rhythm_app/screens/hubs/lighting_chat_screen.dart';
 
 void main() {
   testWidgets(
-      'unavailable assistant closes hub, retries, and observes account loss',
+      'unavailable assistant skips hub calls, retries, and observes account loss',
       (t) async {
     final account = ValueNotifier(true);
-    var attempts = 0, closes = 0;
+    var attempts = 0, hubCalls = 0;
     await t.pumpWidget(MaterialApp(
         home: LightingChatScreen(
-      openHub: ({bool reconnect = false}) async => LightingChatHub([], {},
-          (_, __) async => throw StateError('unexpected hub call'),
-          () => closes++),
+      openHub: ({bool reconnect = false}) async {
+        hubCalls++;
+        return LightingChatHub([], {}, (_, __) async => {},
+            () => throw StateError('unexpected hub call'));
+      },
       openAgent: () async {
         attempts++;
         return null;
@@ -29,7 +31,7 @@ void main() {
     expect(find.byType(TextField), findsNothing);
     await t.tap(find.text('Try again'));
     await t.pumpAndSettle();
-    expect((attempts, closes), (2, 2));
+    expect((attempts, hubCalls), (2, 0));
     account.value = false;
     await t.pump();
     expect(find.textContaining('Your account or hub changed'), findsOneWidget);

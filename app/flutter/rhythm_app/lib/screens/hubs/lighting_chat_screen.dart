@@ -3,7 +3,8 @@ import 'dart:async';
 import 'package:dio/dio.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
-import 'package:rhythm_core/rhythm_core.dart' show DirectHubAccess;
+import 'package:rhythm_core/rhythm_core.dart' show DirectHubAccess, HubEndpoint;
+import 'package:rhythm_sdk/rhythm_sdk.dart' show RhythmAuthApi;
 
 import '../../providers/home_provider.dart';
 import '../../providers/server_sync_provider.dart';
@@ -13,6 +14,7 @@ import '../../services/customer_assistant_service.dart';
 import '../../services/lighting_chat_service.dart';
 import '../../services/home_agent_client.dart';
 import 'home_agent_chat.dart';
+import 'remote_home_agent_chat.dart';
 import '../settings/dialogs/sign_in_modal.dart';
 import '../../widgets/assistant_chat_widgets.dart';
 import '../../widgets/connect_hub_screen.dart';
@@ -26,6 +28,8 @@ class LightingChatScreen extends StatefulWidget {
       required this.changes,
       required this.local,
       this.openAgent,
+      this.remoteOwnerApi,
+      this.legacyCurrent,
       this.pairPhone,
       this.initialRoomId});
   final Future<LightingChatHub> Function({bool reconnect}) openHub;
@@ -33,6 +37,8 @@ class LightingChatScreen extends StatefulWidget {
   final bool Function() current;
   final Listenable changes;
   final Future<HomeAgentClient?> Function()? openAgent;
+  final RemoteChatOwnerApi? remoteOwnerApi;
+  final bool Function()? legacyCurrent;
   final bool local;
   final String? initialRoomId;
   final Future<void> Function()? pairPhone;
@@ -60,45 +66,82 @@ class LightingChatScreen extends StatefulWidget {
           sync.connectedServerInstanceId != null;
     }
 
-    if (!connected()) {
+    // A known installation can reopen cloud chat even while the app's hub
+    // connection is still coming up. Only the v2 path requires a live connection.
+    if (!connected() && homes.activeServerHub?.serverInstanceId == null) {
       await ConnectHubScreen.show(context);
       if (!context.mounted || !account.isCurrentAccount() || !connected()) {
         return;
       }
     }
-    final hub = homes.activeServerHub!,
-        endpoint = sync.activeConnectionEndpoint!;
-    final instance = sync.connectedServerInstanceId!;
-    final direct = DirectHubAccess.capture();
-    bool current() =>
-        account.isCurrentAccount() &&
-        direct.isSameSelection &&
-        homes.currentHome?.id == hub.homeId &&
-        homes.activeServerHub?.id == hub.id &&
-        sync.connection.connected &&
-        sync.connectedServerHub?.id == hub.id &&
-        sync.connectedServerHub?.homeId == hub.homeId &&
-        sync.connectedServerInstanceId == instance &&
-        sync.activeConnectionEndpoint == endpoint;
-    final local = endpoint == hub.endpoint;
+    final hub = homes.activeServerHub!;
+    final instance =
+        connected() ? sync.connectedServerInstanceId! : hub.serverInstanceId!;
+    bool current() {
+      final selected = homes.activeServerHub;
+      return account.isCurrentAccount() &&
+          homes.currentHome?.id == hub.homeId &&
+          selected?.id == hub.id &&
+          selected?.homeId == hub.homeId &&
+          (selected?.serverInstanceId == null ||
+              selected?.serverInstanceId == instance) &&
+          (!connected() || sync.connectedServerInstanceId == instance);
+    }
+
+    bool onLocalNetwork() =>
+        connected() &&
+        sync.activeConnectionEndpoint == homes.activeServerHub?.endpoint;
+    HubEndpoint? legacyEndpoint;
+    bool Function()? legacySelectionCurrent;
+    bool legacyCurrent() =>
+        current() &&
+        legacySelectionCurrent?.call() == true &&
+        connected() &&
+        legacyEndpoint != null &&
+        sync.activeConnectionEndpoint == legacyEndpoint;
+
     await Navigator.push<void>(
         context,
         MaterialPageRoute(
             builder: (ctx) => LightingChatScreen(
-                  openHub: ({bool reconnect = false}) => LightingChatConnection(
-                    baseUrl: endpoint.baseUrl,
-                    ownerToken: homes.activeServerHub?.token,
-                    local: local,
-                    accountId: user,
-                    instance: instance,
-                    current: () => ctx.mounted && current(),
-                  ).open(reconnect: reconnect),
+                  openHub: ({bool reconnect = false}) async {
+                    if (!connected()) await ConnectHubScreen.show(ctx);
+                    if (!ctx.mounted || !current() || !connected()) {
+                      throw LightingChatAccessIssue.localNetwork;
+                    }
+                    final endpoint = sync.activeConnectionEndpoint!;
+                    final direct = DirectHubAccess.capture();
+                    legacyEndpoint = endpoint;
+                    legacySelectionCurrent = () => direct.isSameSelection;
+                    return LightingChatConnection(
+                      baseUrl: endpoint.baseUrl,
+                      ownerToken: homes.activeServerHub?.token,
+                      local: onLocalNetwork(),
+                      accountId: user,
+                      instance: instance,
+                      current: () => ctx.mounted && legacyCurrent(),
+                    ).open(reconnect: reconnect);
+                  },
                   initialRoomId: initialRoomId,
                   openAgent: () => HomeAgentClient.discover(
                       hub.homeId, instance, () => ctx.mounted && current()),
+                  remoteOwnerApi: ({required local}) {
+                    if (!ctx.mounted ||
+                        !current() ||
+                        !connected() ||
+                        (local && !onLocalNetwork())) {
+                      return null;
+                    }
+                    final token = homes.activeServerHub?.token;
+                    if (token == null || token.isEmpty) return null;
+                    return RhythmAuthApi(
+                        baseUrl: sync.activeConnectionEndpoint!.baseUrl,
+                        authToken: token);
+                  },
                   pairPhone: () => ConnectHubScreen.show(ctx),
                   current: current,
-                  local: local,
+                  legacyCurrent: legacyCurrent,
+                  local: onLocalNetwork(),
                   account: account,
                   changes:
                       Listenable.merge([homes, sync, DirectHubAccess.changes]),
@@ -119,7 +162,8 @@ class _LightingChatState extends State<LightingChatScreen> {
       mounted &&
       !_ended &&
       widget.current() &&
-      widget.account.isCurrentAccount();
+      widget.account.isCurrentAccount() &&
+      (_hub == null || (widget.legacyCurrent?.call() ?? true));
 
   @override
   void initState() {
@@ -156,32 +200,34 @@ class _LightingChatState extends State<LightingChatScreen> {
       _issue = null;
     });
     try {
-      final hub = await widget.openHub(reconnect: reconnect);
-      if (!_active) {
-        hub.close();
-        return;
-      }
-      HomeAgentClient? agent;
-      try {
-        agent = await widget.openAgent?.call();
-      } catch (_) {
-        hub.close();
-        rethrow;
-      }
+      final agent = await widget.openAgent?.call();
       if (!_active) {
         agent?.close();
-        hub.close();
         return;
       }
       if (agent == null) {
-        hub.close();
         setState(() => _issue = const _SessionUnavailable());
         return;
       }
-      setState(() {
-        _hub = hub;
-        _agent = agent;
-      });
+      if (agent.supportsRemoteChat) {
+        setState(() => _agent = agent);
+        return;
+      }
+      try {
+        final hub = await widget.openHub(reconnect: reconnect);
+        if (!_active || widget.legacyCurrent?.call() == false) {
+          hub.close();
+          agent.close();
+          return;
+        }
+        setState(() {
+          _hub = hub;
+          _agent = agent;
+        });
+      } catch (_) {
+        agent.close();
+        rethrow;
+      }
     } catch (error) {
       if (_active) setState(() => _issue = error);
     } finally {
@@ -248,6 +294,12 @@ class _LightingChatState extends State<LightingChatScreen> {
   @override
   Widget build(BuildContext context) {
     final hub = _hub, agent = _agent;
+    if (_active && agent?.supportsRemoteChat == true) {
+      return RemoteHomeAgentChat(
+          client: agent!,
+          current: () => _active,
+          ownerApi: widget.remoteOwnerApi ?? ({required local}) => null);
+    }
     if (_active && hub != null && agent != null) {
       return HomeAgentChat(
           client: agent,

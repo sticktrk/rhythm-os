@@ -8,7 +8,8 @@ reaches a hub through its active support grant.
 | --- | --- | --- |
 | Resident app or resident MCP client | `POST /functions/v1/customer-assistant` | The signed-in resident's Supabase access token. The service verifies the user and applies current household membership. |
 | Staff console or staff MCP client | `POST /api/assistant/mcp` on the admin API | An enabled staff identity on each request. Hub calls also require the customer's grant and matching live hub identity. Household observations and writes require the admin role. |
-| Resident app after hub selection | Selected local or authorized remote hub connection | The app's enrolled device credential. The account service never needs this credential. |
+| Resident app after hub selection | Selected local or authorized remote hub connection | The app's enrolled device credential. Hub owner approval always uses this route. |
+| Hosted lighting chat v3 | Lighting Agent Worker to the managed Remote MCP tunnel | A dedicated hub agent credential issued by an owner. The Worker also checks the resident's active account and membership before each hub request. |
 
 MCP clients use Streamable HTTP, list the tools, and read the contract resource
 advertised by the service. The resident app has no account chat: AI Assistant
@@ -64,61 +65,51 @@ deletion are handoffs to the resident.
 
 ## Model and telemetry boundary
 
-The mobile AI Assistant opens from the gear menu or Rhythm Pro. The phone
-uses the selected hub’s typed operation route with its verified owner token.
-Older hubs may offer the revocable agent transport. The assistant offers a
-retry when its hosted session is unavailable. Account settings provide member
-removal and support-access revocation. Away from home, agent access requires
-an enabled tunnel and Remote MCP.
+The mobile AI Assistant opens from the gear menu or Rhythm Pro. The Worker
+advertises `remote_mcp_chat` at `POST /v2/open` when v3 is available. The app
+then uses the v3 chat for the selected installation. This path requires a
+managed tunnel, Remote MCP and an owner-issued assistant credential. The
+Worker anchors the destination in Supabase's protected hub record and checks
+live membership before every hub call. It stores the scoped credential
+encrypted. The owner credential stays in the app's device credential store.
 
-A conversation starts with a message. The phone resolves room names against
-live hub topology. A named room takes priority over the room just discussed.
-Opening chat in a home with several rooms leaves the target open. When a
-request needs clarification, the resident can reply with a room name or
-number in the conversation and continue the original request. General
-questions can be answered without a room. The lighting agent hosted on
-Cloudflare Workers uses OpenAI for room descriptions, whole-home scene
-design and optional photo interpretation.
+The Worker uses the Cloudflare Agents SDK to store chat text, normalized
+photos, model tool calls and tool results in the conversation's SQLite Durable
+Object. Closing the screen leaves the turn running and the app reloads the
+conversation on reopen. Chat expires after seven days of inactivity. Clear chat erases its Worker conversation and detaches
+its credential. Account deletion queues the same erasure for every indexed
+conversation. Hub revocation ends the credential's authority on the next hub
+call. Account or membership removal also prevents the next hosted hub call.
+
+The hosted v3 assistant discovers tools and guidance from the hub at runtime.
+The model resolves rooms and exclusions using hub evidence. A hub preview
+describes the pending change. The app loads the hub's review with the owner
+credential and sends the owner's decision to the hub. The Worker reads the
+hub's receipt and adds its outcome to the conversation. It distinguishes
+approval and dispatch from physically observed results.
+
+The Worker calls the OpenAI Responses API with provider response storage
+disabled. Requests can include resident chat text, photos, offered operations,
+room and scene names, device descriptions and hub readings. When enabled, AI
+Gateway logs those request and response payloads with account and turn IDs,
+usage and duration. Workers Logs carry structured request, turn and plan
+outcomes. The app's product analytics carry bounded outcome and latency
+fields. Gateway logs follow the gateway's retention and deletion settings
+independently of clear chat and account erasure.
 [Resident lighting agent](../../cloud/lighting-agent/README.md)
 
-When the Worker advertises `full_configuration`, the phone shares the names
-and lighting documents relevant to the resident’s request by default. Residents
-can disable sharing in the conversation. The phone enforces that choice by
-leaving names and documents out of its requests. The Worker checks what it
-receives and keeps no sharing preference of its own. With sharing on, the
-display names of the targets in scope go with each model call. A lighting
-document goes only after the model asks to read that target. Once the phone
-resolves the scope, the model can request specific profile, schedule, scene,
-room, or device readings. The phone replaces identifiers with session references and includes
-only supported lighting fields. The Worker checks field names and identifier
-shapes. It passes the text inside an allowed field, such as a scene description,
-as written. Model calls disable response storage. Durable
-progress retains reviewed plan arguments for recovery, which can include a
-name needed for the change. Operational metrics and durable progress omit
-the read documents, name lists and conversation text. When the engine cannot
-express a request, the Worker records its category from a fixed list.
-
-Older Worker clients send their supported coarse room readings and capabilities.
-An earlier client that offers projected setting reads can send those values
-after the resident enables sharing. Older phones using the room-only Edge
-Function send a resolved room’s numerical and enumerated lighting values and
-adjustment types to the authenticated customer assistant function. An unresolved turn offers only conversation and local room
-discovery. Up to eight recent messages go to OpenAI with response storage
-disabled. Hub identifiers, credentials, inventory and raw readbacks stay on the
-phone. Room names typed by the resident can appear in their messages.
-
-A model can propose brightness, warmth, power, color or a curve preview. The
-phone validates the arguments, shows the exact target and calls the selected
-hub only after a tap. Its receipt distinguishes the hub's target from lamp
-readback. The app can undo a preview using the hub-issued trial ID.
+Released v2 clients continue to resolve scope on the phone and send scoped
+messages, selected names and lighting data according to their sharing setting.
+Their Worker object retains plan progress and their phone holds the
+transcript. The room-only account function serves existing compatible clients
+with recent messages and projected room values. It does not call the hub.
 
 Both the Worker and room-only Edge Function use the server secret
-`OPENAI_API_KEY` and default to `gpt-6.2-sol`. A deployment can set
-`RHYTHM_CHAT_MODEL` in both runtimes to use another OpenAI Responses API model
-with image input, JSON output and strict function calling. Apply the lighting chat usage migration
-before deployment. The free preview allows 60 model requests per resident per
-UTC day. The database keeps one counter per account and deletes it with the
-account. Closing chat discards its transcript.
+`OPENAI_API_KEY` and default to `gpt-6.2-sol`. Set `RHYTHM_CHAT_MODEL` to
+evaluate and deploy a compatible OpenAI Responses model. Apply the lighting
+chat usage migration before deployment. The shared daily allowance is charged
+once per accepted v3 turn and once per v2 model call. The database keeps one
+counter per account and deletes it with the account.
 
 An external MCP client chooses and operates its own model. The account MCP
 response projection exposes opaque IDs, enumerated roles and outcomes, boolean

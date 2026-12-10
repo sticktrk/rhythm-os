@@ -12,7 +12,10 @@ Deno.test("live resident, membership and enabled installation are required befor
   let member = true,
     paired = true,
     anonymous = false,
+    deleted = false,
     available = true,
+    remoteDisabled = false,
+    managedHost = "paired.boxes.example",
     reservations = 0;
   const env = (
     key: string,
@@ -20,12 +23,15 @@ Deno.test("live resident, membership and enabled installation are required befor
     SUPABASE_URL: "https://account.invalid",
     SUPABASE_ANON_KEY: "public",
     SUPABASE_SERVICE_ROLE_KEY: "private",
+    RHYTHM_REMOTE_ACCESS_DOMAIN: "boxes.example",
   }[key]);
   const http: typeof fetch = async (input, init) => {
     const req = new Request(input, init), url = new URL(req.url);
     if (url.pathname === "/auth/v1/user") {
       same(req.headers.get("authorization"), "Bearer resident");
-      return Response.json({ id: actor, is_anonymous: anonymous });
+      return deleted
+        ? Response.json({ message: "User unavailable" }, { status: 401 })
+        : Response.json({ id: actor, is_anonymous: anonymous });
     }
     if (url.pathname === "/rest/v1/homes") {
       same(url.searchParams.get("id"), "eq." + home);
@@ -37,7 +43,26 @@ Deno.test("live resident, membership and enabled installation are required befor
       same(url.searchParams.get("server_instance_id"), "eq.box");
       same(url.searchParams.get("type"), "eq.server");
       same(url.searchParams.get("enabled"), "eq.true");
-      return Response.json(paired ? [{ id: hub }] : []);
+      return Response.json(
+        paired
+          ? [{
+            id: hub,
+            remote_access_disabled_at: remoteDisabled ? "2026-12-10" : null,
+            remote_endpoint: {
+              host: "client-input.invalid",
+              port: 443,
+              useSsl: true,
+            },
+          }]
+          : [],
+      );
+    }
+    if (url.pathname === "/rest/v1/hub_remote_access") {
+      same(req.headers.get("authorization"), "Bearer resident");
+      same(url.searchParams.get("hub_id"), "eq." + hub);
+      same(url.searchParams.get("home_id"), "eq." + home);
+      same(url.searchParams.get("server_instance_id"), "eq.box");
+      return Response.json(managedHost ? [{ hostname: managedHost }] : []);
     }
     same(url.pathname, "/rest/v1/rpc/reserve_lighting_chat_turn");
     same(await req.json(), { p_actor: actor });
@@ -73,4 +98,35 @@ Deno.test("live resident, membership and enabled installation are required befor
   available = false;
   same((await call("reserve")).status, 429);
   same(reservations, 2);
+
+  const target = {
+    actor,
+    hub,
+    mcp_url: `https://${managedHost}/api/assistant/mcp`,
+  };
+  const unavailable = { actor, hub, mcp_url: null };
+  available = true;
+  same(await (await call("agent_check")).json(), target);
+  same(await (await call("agent_reserve")).json(), target);
+  same(reservations, 3);
+  remoteDisabled = true;
+  same(await (await call("agent_reserve")).json(), unavailable);
+  same(reservations, 3);
+  remoteDisabled = false;
+  for (
+    const invalid of [
+      "",
+      "client-input.invalid",
+      "box/leaf.boxes.example",
+      "box.boxes.example.invalid",
+    ]
+  ) {
+    managedHost = invalid;
+    same(await (await call("agent_check")).json(), unavailable);
+  }
+  member = false;
+  same((await call("agent_check")).status, 403);
+  member = true;
+  deleted = true;
+  same((await call("agent_check")).status, 401);
 });

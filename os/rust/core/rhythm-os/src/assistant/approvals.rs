@@ -22,6 +22,7 @@ pub(super) struct Caller {
     pub(super) role: Option<ApiTokenRole>,
     credential: Option<String>,
     unattended: bool,
+    lighting_chat: bool,
 }
 
 impl Caller {
@@ -32,8 +33,13 @@ impl Caller {
         Self {
             role: info.and_then(|Extension(i)| i.role),
             credential: token.as_ref().map(|Extension(t)| t.binding_id.clone()),
+            lighting_chat: token.as_ref().is_some_and(|Extension(t)| t.lighting_chat),
             unattended: token.is_some_and(|Extension(t)| t.unattended_changes),
         }
+    }
+
+    fn lighting_chat_credential(&self) -> Option<&str> {
+        self.credential.as_deref().filter(|_| self.lighting_chat)
     }
 }
 
@@ -140,11 +146,15 @@ impl Review {
                         .agent_clients
                         .iter()
                         .any(|client| &client.id == id)
-                        || s.api_auth.agent_tokens.iter().any(|t| {
-                            &t.id == id
-                                && t.expires_at_epoch_ms
-                                    .is_none_or(|at| at > current_epoch_ms())
-                        })
+                        || s.api_auth
+                            .agent_tokens
+                            .iter()
+                            .chain(&s.api_auth.lighting_chat_tokens)
+                            .any(|t| {
+                                &t.id == id
+                                    && t.expires_at_epoch_ms
+                                        .is_none_or(|at| at > current_epoch_ms())
+                            })
                 }))
     }
 }
@@ -218,7 +228,7 @@ pub(super) fn register(
 
 pub(super) fn outcome(state: &SharedState, caller: &Caller, args: &Value) -> Result<Value> {
     let id = args["plan_id"].as_str().ok_or_else(stale)?;
-    let s = state.lock().map_err(|_| unavailable())?;
+    let mut s = state.lock().map_err(|_| unavailable())?;
     if let Some(r) = s.assistant_approvals.0.get(id) {
         if &r.caller != caller {
             return Err(stale());
@@ -228,6 +238,11 @@ pub(super) fn outcome(state: &SharedState, caller: &Caller, args: &Value) -> Res
                 && (!matches!(r.status, Status::Reviewed | Status::Awaiting) || r.current(&s)))
         {
             return Ok(r.response(id));
+        }
+    }
+    if let Some(credential) = caller.lighting_chat_credential() {
+        if let Some(outcome) = history::lighting_chat_outcome(&mut s, id, credential)? {
+            return Ok(outcome);
         }
     }
     Ok(json!({"status":"expired","plan_id":id}))
@@ -307,7 +322,16 @@ async fn run(
             let preview = review.preview.clone();
             let origin = review.origin.id.clone();
             let owner_approval = review.owner_approval;
-            if let Err(error) = history::begin(&mut app, &id, &origin, &preview, owner_approval) {
+            let lighting_chat_credential =
+                review.caller.lighting_chat_credential().map(str::to_owned);
+            if let Err(error) = history::begin(
+                &mut app,
+                &id,
+                &origin,
+                &preview,
+                owner_approval,
+                lighting_chat_credential.as_deref(),
+            ) {
                 if let Some(review) = app.assistant_approvals.0.get_mut(&id) {
                     review.status = Status::Reviewed;
                 }
@@ -399,6 +423,48 @@ pub(crate) struct OwnerDecision {
     decision: Decision,
 }
 
+enum Decided {
+    Declined(Value),
+    Apply(&'static LightAssistantOperationDto, Value),
+}
+
+fn decide_plan(
+    state: &SharedState,
+    id: &str,
+    decision: Decision,
+) -> std::result::Result<Decided, StatusCode> {
+    let mut s = state
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let review = s
+        .assistant_approvals
+        .0
+        .get(id)
+        .ok_or(StatusCode::CONFLICT)?;
+    if !matches!(review.status, Status::Awaiting) || !review.current(&s) {
+        return Err(StatusCode::CONFLICT);
+    }
+    let expires = review.expires;
+    if matches!(decision, Decision::Decline) {
+        if let Some(credential) = review.caller.lighting_chat_credential().map(str::to_owned) {
+            let origin = review.origin;
+            history::decline_lighting_chat(&mut s, id, &origin.id, &credential)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        }
+        let mut review = s.assistant_approvals.0.remove(id).unwrap();
+        review.discard_native(&mut s);
+        review.status = Status::Declined;
+        let result = review.response(id);
+        s.assistant_approvals.0.insert(id.to_owned(), review);
+        attention::resolved(&s, "plan", id, expires);
+        return Ok(Decided::Declined(result));
+    }
+    attention::resolved(&s, "plan", id, expires);
+    let review = s.assistant_approvals.0.get_mut(id).unwrap();
+    review.status = Status::Running;
+    Ok(Decided::Apply(review.apply, review.args.clone()))
+}
+
 pub(crate) async fn decide(
     State(state): State<SharedState>,
     info: Option<Extension<ApiAuthRequestInfo>>,
@@ -408,35 +474,28 @@ pub(crate) async fn decide(
     if !owner(info) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let (op, args) = {
-        let Ok(mut s) = state.lock() else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    // The decision and its dispatch continue together if the phone disconnects.
+    tokio::spawn(async move {
+        let decision_state = state.clone();
+        let plan = id.clone();
+        let decision =
+            tokio::task::spawn_blocking(move || decide_plan(&decision_state, &plan, body.decision))
+                .await;
+        let (op, args) = match decision {
+            Ok(Ok(Decided::Apply(op, args))) => (op, args),
+            Ok(Ok(Decided::Declined(receipt))) => return Json(receipt).into_response(),
+            Ok(Err(status)) => return status.into_response(),
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
-        let Some(review) = s.assistant_approvals.0.get(&id) else {
-            return StatusCode::CONFLICT.into_response();
-        };
-        if !matches!(review.status, Status::Awaiting) || !review.current(&s) {
-            return StatusCode::CONFLICT.into_response();
+        match run(state, id, op, args).await {
+            Ok(receipt) => Json(receipt).into_response(),
+            Err(error) => (
+                StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                Json(error.envelope()),
+            )
+                .into_response(),
         }
-        attention::resolved(&s, "plan", &id, review.expires);
-        if matches!(body.decision, Decision::Decline) {
-            let mut review = s.assistant_approvals.0.remove(&id).unwrap();
-            review.discard_native(&mut s);
-            review.status = Status::Declined;
-            let result = review.response(&id);
-            s.assistant_approvals.0.insert(id, review);
-            return Json(result).into_response();
-        }
-        let review = s.assistant_approvals.0.get_mut(&id).unwrap();
-        review.status = Status::Running;
-        (review.apply, review.args.clone())
-    };
-    match run(state, id, op, args).await {
-        Ok(receipt) => Json(receipt).into_response(),
-        Err(error) => (
-            StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            Json(error.envelope()),
-        )
-            .into_response(),
-    }
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }

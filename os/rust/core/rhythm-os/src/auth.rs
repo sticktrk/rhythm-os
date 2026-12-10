@@ -27,6 +27,8 @@ use crate::state::{current_epoch_ms, AppState, SharedState};
 
 const TOKEN_RANDOM_BYTES: usize = 32;
 const AGENT_PREFIX: &str = "rhythm_agent_";
+const LIGHTING_CHAT_PREFIX: &str = "rhythm_agent_lighting_chat_";
+pub(crate) const LIGHTING_CHAT_TOKEN_PATH: &str = "/api/auth/lighting-chat-token";
 const TOKEN_PREFIX: &str = "rhythm_owner_";
 const SUPPORT_TOKEN_PREFIX: &str = "rhythm_support_";
 const SUPPORT_SESSION_TOKEN_PREFIX: &str = "rhythm_support_session_";
@@ -65,6 +67,10 @@ pub struct StoredApiAuth {
     // unrecognized role as an owner or lose the installation's owner tokens.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agent_tokens: Vec<StoredApiToken>,
+    // Older hubs ignore this collection. They must not accept the bearer as
+    // a generic agent when rolling back. Normal auth-file reset clears it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lighting_chat_tokens: Vec<StoredApiToken>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agent_clients: Vec<assistant_oauth::AgentClient>,
 }
@@ -81,6 +87,7 @@ impl Default for StoredApiAuth {
             tokens: Vec::new(),
             agent_clients: vec![],
             agent_tokens: Vec::new(),
+            lighting_chat_tokens: Vec::new(),
         }
     }
 }
@@ -114,18 +121,26 @@ impl StoredApiAuth {
                     .iter()
                     .filter(|item| item.role == ApiTokenRole::Agent),
             )
-            .find(|token| {
+            .map(|token| (token, false))
+            .chain(
+                self.lighting_chat_tokens
+                    .iter()
+                    .filter(|token| token.role == ApiTokenRole::Agent)
+                    .map(|token| (token, true)),
+            )
+            .find(|(token, _)| {
                 !token.is_expired(now)
                     && constant_time_eq(token.token_hash.as_bytes(), candidate_hash.as_bytes())
             })
-            .map(|token| VerifiedApiToken {
+            .map(|(token, lighting_chat)| VerifiedApiToken {
                 id: token.id.clone(),
                 binding_id: token
                     .support_principal
                     .clone()
                     .unwrap_or_else(|| token.id.clone()),
                 role: token.role,
-                unattended_changes: token.unattended_changes,
+                unattended_changes: token.unattended_changes && !lighting_chat,
+                lighting_chat,
                 expires_at_epoch_ms: token.expires_at_epoch_ms,
             })
     }
@@ -151,6 +166,7 @@ pub(crate) struct VerifiedApiToken {
     pub(crate) id: String,
     pub(crate) role: ApiTokenRole,
     pub(crate) unattended_changes: bool,
+    pub(crate) lighting_chat: bool,
     expires_at_epoch_ms: Option<u64>,
 }
 
@@ -278,7 +294,9 @@ fn issue_local_token(
     let mut s = state.lock().map_err(|_| anyhow::anyhow!("lock"))?;
     let mut auth = s.api_auth.clone();
     prune_expired_tokens(&mut auth.tokens, current_epoch_ms());
-    let collection = if role == ApiTokenRole::Agent {
+    let collection = if prefix == LIGHTING_CHAT_PREFIX {
+        &mut auth.lighting_chat_tokens
+    } else if role == ApiTokenRole::Agent {
         &mut auth.agent_tokens
     } else {
         &mut auth.tokens
@@ -568,19 +586,7 @@ pub fn manage_agent_token(
         );
     }
     if let Some(id) = revoke_id {
-        let Ok(mut s) = state.lock() else {
-            return ApiResponse::server_error("State unavailable");
-        };
-        let mut auth = s.api_auth.clone();
-        auth.agent_tokens.retain(|token| token.id != id);
-        auth.agent_clients.retain(|client| client.id != id);
-        if let Some(storage) = &s.storage {
-            if let Err(error) = storage.save_api_auth(&auth) {
-                return ApiResponse::server_error(error);
-            }
-        }
-        s.api_auth = auth;
-        return ApiResponse::no_content();
+        return revoke_agent_token(state, id, false);
     }
     let options = TokenOptions {
         unattended_changes,
@@ -605,6 +611,64 @@ pub fn manage_agent_token(
         ),
         Err(error) => ApiResponse::server_error(error),
     }
+}
+
+pub(crate) fn issue_lighting_chat_token(
+    state: &SharedState,
+    info: Option<ApiAuthRequestInfo>,
+) -> ApiResponse {
+    if !info.is_some_and(|info| info.role == Some(ApiTokenRole::Owner) && !info.via_remote_access) {
+        return ApiResponse::forbidden("Lighting chat setup requires a local authenticated owner");
+    }
+    if !state.lock().is_ok_and(|s| s.pro_settings.remote_mcp) || !managed_tunnel_enabled(state) {
+        return ApiResponse::forbidden(
+            "Turn on Remote Access and Remote MCP to connect lighting chat",
+        );
+    }
+    match issue_local_token(
+        state,
+        ApiTokenRole::Agent,
+        LIGHTING_CHAT_PREFIX,
+        None,
+        None,
+        TokenOptions::default(),
+    ) {
+        Ok(issued) => ApiResponse::json_ok(
+            json!({"token_id":issued.id,"token":issued.token,"role":"agent",
+                "unattended_changes":false})
+            .to_string(),
+        ),
+        Err(error) => ApiResponse::server_error(error),
+    }
+}
+
+pub(crate) fn revoke_lighting_chat_token(
+    state: &SharedState,
+    token: Option<VerifiedApiToken>,
+) -> ApiResponse {
+    match token.filter(|token| token.lighting_chat) {
+        Some(token) => revoke_agent_token(state, &token.id, true),
+        None => ApiResponse::forbidden("Lighting chat credential required"),
+    }
+}
+
+fn revoke_agent_token(state: &SharedState, id: &str, lighting_chat_only: bool) -> ApiResponse {
+    let Ok(mut s) = state.lock() else {
+        return ApiResponse::server_error("State unavailable");
+    };
+    let mut auth = s.api_auth.clone();
+    auth.lighting_chat_tokens.retain(|token| token.id != id);
+    if !lighting_chat_only {
+        auth.agent_tokens.retain(|token| token.id != id);
+        auth.agent_clients.retain(|client| client.id != id);
+    }
+    if let Some(storage) = &s.storage {
+        if let Err(error) = storage.save_api_auth(&auth) {
+            return ApiResponse::server_error(error);
+        }
+    }
+    s.api_auth = auth;
+    ApiResponse::no_content()
 }
 
 pub fn handle_issue_support_token(
@@ -784,26 +848,43 @@ pub async fn require_api_auth_middleware(
     let scoped = verified_bearer
         .as_ref()
         .is_some_and(|token| token.role == ApiTokenRole::Agent);
-    if auth_info.via_remote_access && (scoped || req.uri().path() == crate::assistant::MCP_PATH) {
+    let lighting_chat = verified_bearer
+        .as_ref()
+        .is_some_and(|token| token.lighting_chat);
+    let self_revoke = lighting_chat
+        && req.method() == Method::DELETE
+        && req.uri().path() == LIGHTING_CHAT_TOKEN_PATH;
+    // MCP Streamable HTTP clients may probe GET for a server event stream.
+    // The stateless hub answers 405 so the client can continue over POST.
+    let chat_mcp = lighting_chat
+        && req.uri().path() == crate::assistant::MCP_PATH
+        && matches!(*req.method(), Method::GET | Method::POST);
+    if lighting_chat && !self_revoke && !chat_mcp {
+        return forbidden("Lighting chat credentials are scoped to MCP and revocation");
+    }
+    if auth_info.via_remote_access
+        && !self_revoke
+        && (scoped || req.uri().path() == crate::assistant::MCP_PATH)
+    {
         if !state.lock().is_ok_and(|s| s.pro_settings.remote_mcp) {
             return forbidden("Remote MCP is turned off on this hub");
         }
         if verified_bearer.is_none() {
             return unauthorized("Agent credential required");
         }
-        let storage = state.lock().ok().and_then(|s| s.storage.clone());
-        let enabled = tokio::task::spawn_blocking(move || {
-            storage
-                .and_then(|s| s.load_remote_access_config().ok().flatten())
-                .is_some_and(|config| config.enabled && !config.connector_token.trim().is_empty())
-        })
-        .await
-        .unwrap_or(false);
+        let shared = state.clone();
+        let enabled = tokio::task::spawn_blocking(move || managed_tunnel_enabled(&shared))
+            .await
+            .unwrap_or(false);
         if !enabled {
             return forbidden("The managed tunnel is turned off on this hub");
         }
     }
-    if scoped && !crate::assistant::transport::agent_route(req.method(), req.uri().path()) {
+    if scoped
+        && !self_revoke
+        && !chat_mcp
+        && !crate::assistant::transport::agent_route(req.method(), req.uri().path())
+    {
         return forbidden("Agent credentials are scoped to assistant operations");
     }
     if verified_bearer.is_none()
@@ -866,6 +947,13 @@ pub async fn require_api_auth_middleware(
     }
 
     next.run(req).await
+}
+
+fn managed_tunnel_enabled(state: &SharedState) -> bool {
+    let storage = state.lock().ok().and_then(|s| s.storage.clone());
+    storage
+        .and_then(|s| s.load_remote_access_config().ok().flatten())
+        .is_some_and(|config| config.enabled && !config.connector_token.trim().is_empty())
 }
 
 fn auth_status_payload(
@@ -1290,6 +1378,7 @@ mod tests {
             require_api_auth: None,
             agent_clients: vec![],
             agent_tokens: vec![],
+            lighting_chat_tokens: vec![],
             tokens: vec![StoredApiToken {
                 support_principal: None,
                 unattended_changes: false,

@@ -2,7 +2,10 @@ import { getAgentByName } from "agents";
 import { Buffer } from "node:buffer";
 import jpeg from "jpeg-js";
 import { z } from "zod";
+import { access } from "./access.ts";
 import { ConversationIndex, LightingConversation } from "./conversation.ts";
+import { RemoteLightingChat, type RemoteChatAuth } from "./remote_chat.ts";
+import type { ProviderConfiguration } from "./provider.ts";
 import {
   documentProposalSchema,
   Failure,
@@ -12,12 +15,14 @@ import {
 } from "./planner.ts";
 import { controlCatalog, expandSurface, proposeSchema } from "./surface.ts";
 
-export { ConversationIndex, LightingConversation };
-export interface Env {
+export { ConversationIndex, LightingConversation, RemoteLightingChat };
+export interface Env extends ProviderConfiguration {
   CONVERSATIONS: DurableObjectNamespace<LightingConversation>;
   RESIDENT_INDEX: DurableObjectNamespace<ConversationIndex>;
-  OPENAI_API_KEY?: string;
-  RHYTHM_CHAT_MODEL?: string;
+  REMOTE_CONVERSATIONS?: DurableObjectNamespace<RemoteLightingChat>;
+  REMOTE_MCP_CHAT?: string;
+  CHAT_CREDENTIAL_KEY?: string;
+  WORKER_LOADER?: WorkerLoader;
   SUPABASE_URL: string;
   SUPABASE_PUBLISHABLE_KEY: string;
   ACCEPT_NEW_TURNS: string;
@@ -57,35 +62,6 @@ async function bounded(req: Request, max: number) {
   }
   return Buffer.concat(chunks, count);
 }
-async function access(
-  env: Env,
-  bearer: string,
-  home: string,
-  instance: string,
-  action: string,
-) {
-  const res = await fetch(
-    new URL("/functions/v1/lighting-agent-access", env.SUPABASE_URL),
-    {
-      method: "POST",
-      redirect: "manual",
-      cache: "no-store",
-      headers: {
-        authorization: bearer,
-        apikey: env.SUPABASE_PUBLISHABLE_KEY,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({ home, instance, action }),
-      signal: AbortSignal.timeout(10000),
-    },
-  );
-  if (!res.ok)
-    throw new Failure(
-      [401, 403, 429].includes(res.status) ? res.status : 503,
-      "account_unavailable",
-    );
-  return z.object({ actor: id, hub: id.optional() }).parse(await res.json());
-}
 export function normalizedPhoto(raw: Uint8Array): string {
   if (raw.length < 4 || raw[0] !== 255 || raw[1] !== 216)
     throw new Failure(400, "invalid_photo");
@@ -107,21 +83,113 @@ export function normalizedPhoto(raw: Uint8Array): string {
     throw new Failure(400, "invalid_photo");
   }
 }
-async function route(req: Request, env: Env) {
+type RequestTrace = {
+  event: "lighting_chat_request";
+  route: string;
+  turn: string;
+  account?: string;
+  conversation?: string;
+  plan_id?: string;
+  step?: number;
+  step_outcome?: string;
+  duplicate?: boolean;
+};
+
+const turnRequest = z.strictObject({ id, text: z.string().trim().max(4000) });
+const connectRequest = z.strictObject({
+  credential_id: z.string().regex(/^[a-zA-Z0-9_-]{1,120}$/),
+  token: z.string().regex(/^rhythm_agent_lighting_chat_[0-9a-f]{64}$/),
+});
+const stepOutcomes = new Set([
+  "acknowledged", "observed", "verified", "awaiting_owner", "uncertain",
+  "rejected", "walk_started", "partial", "queued",
+]);
+const remoteEnabled = (env: Env) =>
+  env.REMOTE_MCP_CHAT === "true" &&
+  Boolean(env.REMOTE_CONVERSATIONS) &&
+  Buffer.from(env.CHAT_CREDENTIAL_KEY ?? "", "base64").length === 32;
+
+async function turnPayload(req: Request, op: string, remote: boolean, trace: RequestTrace) {
+  function decode(raw: string): unknown {
+    const payload: unknown = JSON.parse(raw);
+    if (payload && typeof payload === "object") {
+      const field = remote || op === "propose" ? "id" : "turn";
+      const turn = id.safeParse((payload as Record<string, unknown>)[field]);
+      if (turn.success) trace.turn = turn.data;
+    }
+    return payload;
+  }
+  if (op === "photo") {
+    if (!req.headers.get("content-type")?.startsWith("multipart/form-data;"))
+      throw new Failure(415, "invalid_content_type");
+    const bytes = await bounded(req, maxPhotoBytes + maxTurnBytes + 4096);
+    const form = await new Response(bytes, {
+      headers: { "content-type": req.headers.get("content-type")! },
+    }).formData();
+    const meta = form.get("turn"), image = form.get("photo");
+    if (typeof meta !== "string" || !image || typeof image === "string" ||
+        image.type !== "image/jpeg")
+      throw new Failure(400, "invalid_photo");
+    if (Buffer.byteLength(meta) > maxTurnBytes || image.size > maxPhotoBytes)
+      throw new Failure(413, "invalid_size");
+    return {
+      payload: decode(meta),
+      photo: normalizedPhoto(new Uint8Array(await image.arrayBuffer())),
+    };
+  }
+  if (!req.headers.get("content-type")?.startsWith("application/json"))
+    throw new Failure(415, "invalid_content_type");
+  const limit = op === "turn" && !remote ? maxTurnBytes : op === "propose" ? 96_000 : 24_000;
+  return {
+    payload: decode((await bounded(req, limit)).toString("utf8")),
+    photo: undefined,
+  };
+}
+
+async function routeRemote(
+  req: Request,
+  env: Env,
+  auth: RemoteChatAuth,
+  name: string,
+  op: string,
+  trace: RequestTrace,
+) {
+  const agent = await getAgentByName(env.REMOTE_CONVERSATIONS!, name);
+  if (op === "open" || op === "status" || op === "clear") {
+    const result = op === "clear"
+      ? await agent.clear(auth)
+      : await agent.snapshot(auth, op === "status");
+    return json(result.data, result.code);
+  }
+  const { payload, photo } = await turnPayload(req, op, true, trace);
+  if (op === "connect") {
+    const result = await agent.enroll(auth, connectRequest.parse(payload));
+    return json(result.data, result.code);
+  }
+  const turn = turnRequest.parse(payload);
+  trace.turn = turn.id;
+  if (!turn.text && !photo) throw new Failure(400, "message_required");
+  const result = await agent.submit(auth, { ...turn, photo });
+  if ("duplicate" in result.data && result.data.duplicate === true) trace.duplicate = true;
+  return json(result.data, result.code);
+}
+
+async function route(req: Request, env: Env, trace: RequestTrace | undefined) {
   const path = new URL(req.url).pathname;
   if (path === new URL(controlCatalog.$id).pathname && req.method === "GET")
     return Response.json(controlCatalog, {
       headers: { "cache-control": "public, max-age=300" },
     });
   if (path === "/health" && req.method === "GET")
-    return json({ service: "lighting-agent", protocol: 2 });
-  const op = path.match(
-    /^\/v[12]\/(open|status|turn|photo|propose|prepare|claim|receipt|cancel|clear|forget)$/,
-  )?.[1];
+    return json({ service: "lighting-agent", protocol: remoteEnabled(env) ? 3 : 2 });
+  const op = path.split("/")[2];
   const v2 = path.startsWith("/v2/");
+  const v3 = path.startsWith("/v3/");
   const inference = op === "open" || op === "turn" || op === "photo";
   // A phone-built proposal needs no inference but exists only on v2.
-  if (!op || (v2 ? !inference && op !== "propose" : op === "propose"))
+  if (!trace || (v3
+    ? !["open", "status", "clear", "connect", "turn", "photo"].includes(op)
+    : v2 ? !inference && op !== "propose" : op === "propose" || op === "connect"))
     return json({}, 404);
   if (req.method !== "POST") return json({}, 405);
   const bearer = req.headers.get("authorization") ?? "";
@@ -138,8 +206,9 @@ async function route(req: Request, env: Env) {
     bearer,
     home,
     instance,
-    op === "forget" ? "identity" : "check",
+    op === "forget" ? "identity" : v3 ? "agent_check" : "check",
   );
+  trace.account = auth.actor;
   const index = env.RESIDENT_INDEX.getByName(auth.actor);
   if (op === "forget") {
     await index.forget();
@@ -155,7 +224,7 @@ async function route(req: Request, env: Env) {
   // Older phones disclose Workers AI and already route this response to the
   // OpenAI room chat. Existing sessions can still reconcile hub receipts.
   if (inference) {
-    if (!v2) return json({ error: "legacy_chat" }, 403);
+    if (!v2 && !v3) return json({ error: "legacy_chat" }, 403);
     if (!env.OPENAI_API_KEY?.trim())
       return json({ error: "inference_unavailable" }, 503);
   }
@@ -172,6 +241,20 @@ async function route(req: Request, env: Env) {
       ),
     ),
   ).toString("hex");
+  trace.conversation = name;
+  if (v3) {
+    if (!env.REMOTE_CONVERSATIONS || (!remoteEnabled(env) && op !== "clear"))
+      return json({ error: "remote_chat_unavailable" }, 404);
+    if (!(await index.register("v3:" + name))) return json({}, 410);
+    return routeRemote(req, env, {
+      bearer,
+      actor: auth.actor,
+      home,
+      hub: auth.hub,
+      instance,
+      mcp_url: auth.mcp_url ?? null,
+    }, name, op, trace);
+  }
   if (!(await index.register(name))) return json({}, 410);
   const agent = await getAgentByName(env.CONVERSATIONS, name);
   if (op === "open") {
@@ -187,6 +270,7 @@ async function route(req: Request, env: Env) {
             scene_drafts: true,
             room_lookup: true,
             surfaces: true,
+            ...(remoteEnabled(env) ? { remote_mcp_chat: true } : {}),
           }
         : reply.data,
       reply.code,
@@ -194,45 +278,14 @@ async function route(req: Request, env: Env) {
   }
   const session = req.headers.get("x-rhythm-session") ?? "";
   if (!id.safeParse(session).success) return json({}, 400);
-  let payload: unknown, photo: string | undefined;
-  if (op === "photo") {
-    if (!req.headers.get("content-type")?.startsWith("multipart/form-data;"))
-      return json({}, 415);
-    const bytes = await bounded(req, maxPhotoBytes + maxTurnBytes + 4096);
-    const form = await new Response(bytes, {
-      headers: { "content-type": req.headers.get("content-type")! },
-    }).formData();
-    const meta = form.get("turn"),
-      image = form.get("photo");
-    if (
-      typeof meta !== "string" ||
-      !image ||
-      typeof image === "string" ||
-      image.type !== "image/jpeg"
-    )
-      return json({}, 400);
-    if (Buffer.byteLength(meta) > maxTurnBytes || image.size > maxPhotoBytes)
-      throw new Failure(413, "invalid_size");
-    payload = JSON.parse(meta);
-    photo = normalizedPhoto(new Uint8Array(await image.arrayBuffer()));
-  } else {
-    if (!req.headers.get("content-type")?.startsWith("application/json"))
-      return json({}, 415);
-    payload = JSON.parse(
-      (
-        await bounded(
-          req,
-          op === "turn" ? maxTurnBytes : op === "propose" ? 96_000 : 24_000,
-        )
-      ).toString("utf8"),
-    );
-  }
+  const { payload, photo } = await turnPayload(req, op, false, trace);
   if (op === "propose") {
     // The phone built this step from a surface it validated. No inference or
     // quota; it becomes the durable plan exactly as a model step would.
     const proposal = z
       .union([proposeSchema, documentProposalSchema])
       .parse(payload);
+    trace.turn = proposal.id;
     const admission = await agent.control(session, "begin", {
       turn: proposal.id,
     });
@@ -244,6 +297,7 @@ async function route(req: Request, env: Env) {
         [proposal.step],
         false,
       );
+      trace.plan_id = reply.data.plan?.id;
       return json(
         reply.code === 200 ? { ...reply.data, proposed: true } : reply.data,
         reply.code,
@@ -255,10 +309,22 @@ async function route(req: Request, env: Env) {
   }
   if (op !== "turn" && op !== "photo") {
     const body = z.record(z.string(), z.unknown()).parse(payload);
+    const plan = id.safeParse(body.plan);
+    if (plan.success) trace.plan_id = plan.data;
+    if (typeof body.index === "number" && Number.isSafeInteger(body.index))
+      trace.step = body.index;
     const reply = await agent.control(session, op, body);
+    if (reply.code === 200) {
+      if (op === "prepare") trace.step_outcome = "prepared";
+      if (op === "claim") trace.step_outcome = "claimed";
+      if (op === "cancel") trace.step_outcome = "cancelled";
+      if (op === "receipt" && typeof body.outcome === "string" && stepOutcomes.has(body.outcome))
+        trace.step_outcome = body.outcome;
+    }
     return json(reply.data, reply.code);
   }
   const turn = turnSchema.parse(payload);
+  trace.turn = turn.turn;
   if (
     turn.messages.at(-1)?.role !== "user" ||
     (!photo && !turn.messages.at(-1)?.text.trim())
@@ -268,8 +334,10 @@ async function route(req: Request, env: Env) {
   if (admission.code !== 200) return json(admission.data, admission.code);
   try {
     await access(env, bearer, home, instance, "reserve");
-    const decision = await infer(env, turn, photo, fetch, () =>
-      access(env, bearer, home, instance, "reserve"),
+    const decision = await infer(
+      env, turn, photo, fetch,
+      () => access(env, bearer, home, instance, "reserve"),
+      { turn: turn.turn, account: auth.actor, conversation: name, route: trace.route },
     );
     await access(env, bearer, home, instance, "check");
     const reply = await agent.finish(
@@ -278,6 +346,7 @@ async function route(req: Request, env: Env) {
       decision.steps,
       Boolean(photo),
     );
+    trace.plan_id = reply.data.plan?.id;
     if (reply.code === 200 && decision.unsupported)
       env.ENGINE_BACKLOG?.writeDataPoint({
         blobs: [decision.unsupported],
@@ -309,14 +378,45 @@ async function route(req: Request, env: Env) {
 }
 export default {
   async fetch(req: Request, env: Env) {
+    const started = performance.now();
+    const endpoint = /^\/v[123]\/(open|status|turn|photo|propose|prepare|claim|receipt|cancel|connect|clear|forget)$/
+      .exec(new URL(req.url).pathname);
+    const suppliedTurn = id.safeParse(req.headers.get("x-rhythm-turn"));
+    const trace: RequestTrace | undefined = endpoint ? {
+      event: "lighting_chat_request",
+      route: endpoint[0].slice(1),
+      turn: suppliedTurn.success ? suppliedTurn.data : crypto.randomUUID(),
+    } : undefined;
+    let response: Response;
     try {
-      return await route(req, env);
+      response = await route(req, env, trace);
     } catch (error) {
       if (error instanceof Failure)
-        return json({ error: error.message }, error.status);
-      if (error instanceof SyntaxError || error instanceof z.ZodError)
-        return json({ error: "invalid_request" }, 400);
-      return json({ error: "service_unavailable" }, 503);
+        response = json({ error: error.message }, error.status);
+      else if (error instanceof SyntaxError || error instanceof z.ZodError)
+        response = json({ error: "invalid_request" }, 400);
+      else response = json({ error: "service_unavailable" }, 503);
     }
+    if (trace) {
+      const reason = response.ok ? undefined :
+        await response.clone().json<{ error?: string; reason?: string }>();
+      const headers = new Headers(response.headers);
+      headers.set("x-rhythm-turn", trace.turn);
+      // The Durable Object records one terminal event for each accepted v3 turn.
+      const queuedTurn = response.status === 202 &&
+        (trace.route === "v3/turn" || trace.route === "v3/photo");
+      if (!queuedTurn) {
+        console.log({
+          ...trace,
+          worker_version: env.CF_VERSION_METADATA?.id ?? "local",
+          status: response.status,
+          latency_ms: Math.round(performance.now() - started),
+          outcome: trace.duplicate ? "duplicate" : response.ok ? "succeeded" : "rejected",
+          error: reason?.error ?? reason?.reason ?? (response.ok ? undefined : "http_" + response.status),
+        });
+      }
+      return new Response(response.body, { status: response.status, headers });
+    }
+    return response;
   },
 } satisfies ExportedHandler<Env>;

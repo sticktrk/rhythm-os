@@ -87,6 +87,10 @@ pub const SHARED_API_ROUTES: &[SharedRoute] = &[
         methods: &["DELETE"],
     },
     SharedRoute {
+        path: crate::auth::LIGHTING_CHAT_TOKEN_PATH,
+        methods: &["POST", "DELETE"],
+    },
+    SharedRoute {
         path: "/health",
         methods: &["GET"],
     },

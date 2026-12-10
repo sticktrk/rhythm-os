@@ -39,7 +39,7 @@ Rhythm ships the answer instead.
 - **Right when you walk in.** Press a button and the room comes on at the value the curve says it should be right now.
 - **Dimming that means something.** Up and down move you along the curve, not to arbitrary percentages.
 - **The veto is yours.** Need more light to cook? Take it. No menu, no negotiation. The rhythm picks itself back up when you are done.
-- **Local, calm, private, immediate.** It runs in your house. No cloud in the loop, no subscription. The sun does not have outages.
+- **Local, calm, private, immediate.** The lighting engine and direct controls run in your house. They work without an internet connection or subscription.
 
 ## What it looks like
 
@@ -56,6 +56,18 @@ The app is where you meet the default: it shows what your home is saying, and ta
 </p>
 
 <p align="center"><sub>Screens from the built-in Virtual Experience. Open the app and tap <em>Try a Virtual Experience</em> to walk the same home with no hardware.</sub></p>
+
+## Lighting assistant
+
+Rhythm's optional AI chat uses a cloud model. With Remote access and Remote
+MCP enabled on a supported hub, the hosted assistant discovers that hub's
+tools and proposes changes. An owner reviews persistent changes in the app.
+The hosted chat keeps its transcript so it can reopen where it left off.
+
+Model requests can include chat text, photos, room and scene names, and hub
+readings. Deployments that configure AI Gateway retain model requests and
+responses in that gateway's private logs under its retention policy.
+[Lighting assistant data and deployment](cloud/lighting-agent/README.md)
 
 ## Works with your lights
 

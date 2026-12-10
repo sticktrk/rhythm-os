@@ -92,7 +92,9 @@ async fn execute(
         return Err(invalid());
     }
     if name == "read_plan_outcome" {
-        return approvals::outcome(&state, &caller, &args);
+        return tokio::task::spawn_blocking(move || approvals::outcome(&state, &caller, &args))
+            .await
+            .map_err(|_| LightAssistantError::internal("state_unavailable", "Hub unavailable"))?;
     }
     if op.tier == OperationTier::PersistentChange {
         return approvals::apply(state, &caller, op, args).await;

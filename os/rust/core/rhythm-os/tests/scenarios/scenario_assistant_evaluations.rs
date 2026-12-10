@@ -206,6 +206,14 @@ fn sleep_boundary() -> rhythm_core::ModeTransitionConfig {
 }
 
 async fn grade(case: &Value, reply: &Value) {
+    if case["clarifies_scope"] == true {
+        assert_eq!(reply["steps"], json!([]));
+        assert_eq!(reply["room_query"], "");
+        assert!(reply["text"]
+            .as_str()
+            .is_some_and(|text| text.contains('?')));
+        return;
+    }
     let steps = reply["steps"].as_array().expect("validated model steps");
     if let Some(reason) = case.get("unsupported") {
         assert!(
@@ -518,7 +526,7 @@ async fn live_model() {
         !requests.contains("") && requests.len() == cases.len(),
         "empty or duplicate request"
     );
-    for family in ["field", "outcome", "unsupported"] {
+    for family in ["field", "outcome", "unsupported", "clarifies_scope"] {
         assert!(
             cases.iter().any(|case| case.get(family).is_some()),
             "missing {family} cases"
@@ -551,8 +559,27 @@ async fn live_model() {
         outcomes[name] = json!({"contract":contract,"selected":target,"targets":[{"ref":target,"included":true,"tools":tools}]});
     }
     outcomes["choose_scene_from_shared_settings"] = shared_scene_turn(&h).await;
-    let fixture =
-        json!({"contract":fixture_contract(&h,ROOM),"reading":reading,"outcomes":outcomes});
+    let remote_tool_ids = [
+        "read_lighting_state",
+        "read_automation_settings",
+        "plan_room_tuning",
+        "apply_room_tuning",
+        "plan_home_scene_edit",
+        "apply_home_scene_edit",
+        "plan_scene_edit",
+        "apply_scene_edit",
+    ];
+    let contract = build_light_assistant_contract(&h.state).unwrap();
+    let remote_tools: Vec<_> = contract
+        .operations
+        .iter()
+        .filter(|op| remote_tool_ids.contains(&op.id.as_str()))
+        .collect();
+    assert_eq!(remote_tools.len(), remote_tool_ids.len());
+    let fixture = json!({
+        "contract":fixture_contract(&h,ROOM), "reading":reading,
+        "outcomes":outcomes, "remote_tools":remote_tools
+    });
     let mut model = Command::new("node")
         .args(["--import", "tsx", "eval/model.ts"])
         .arg(output.path())
