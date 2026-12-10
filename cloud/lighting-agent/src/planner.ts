@@ -436,6 +436,9 @@ export async function infer(
     turn.targets.every(
       (target) =>
         !target.tools.length ||
+        // With no room in focus the phone offers installation operations.
+        // A lookup still resolves the room first; the grounded turn omits them.
+        (turn.room_lookup === true && target.ref.startsWith("h_")) ||
         (target.ref === turn.selected && target.ref.startsWith("r_")),
     );
   const lookup =

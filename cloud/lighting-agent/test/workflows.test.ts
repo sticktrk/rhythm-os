@@ -808,3 +808,27 @@ test("the model reads selected full documents and uses their names without treat
     assert.doesNotMatch(JSON.stringify(body.input), /Previous Room|"mode":"sleep"|read_automation_settings/);
   }), lookup);
 });
+
+test("a room lookup with no focus is not blocked by installation operations", async () => {
+  const hub = "h_" + "6".repeat(24);
+  const request = turnSchema.parse({
+    ...turn,
+    room_lookup: true,
+    selected: null,
+    messages: [{ role: "user", text: "Make it warmer where I cook" }],
+    targets: [
+      { ref: hub, included: true, tools: ["plan_installation_modes"] },
+      { ref: room, included: false, tools: [] },
+    ],
+  });
+  let body = "";
+  const decision = await plan(
+    modelReply({ text: "", steps: [], room_query: "kitchen" }, (sent) => {
+      body = JSON.stringify(sent);
+    }),
+    request,
+  );
+  assert.deepEqual(decision, { text: "", steps: [], room_query: "kitchen" });
+  assert.match(body, /new room takes precedence/);
+  assert.ok(!body.includes(hub) && !body.includes("plan_installation_modes"));
+});

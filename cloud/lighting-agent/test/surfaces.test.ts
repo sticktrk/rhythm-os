@@ -222,3 +222,17 @@ test("a room tuning surface becomes a phone-proposed plan without a second infer
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("the phone and the Worker publish the same control catalog", () => {
+  // The Worker rejects a field it does not list, so a catalog that differs
+  // from the phone's copy turns every shared-configuration turn into a 400.
+  const worker = new URL("../src/control-catalog.json", import.meta.url);
+  const phone = new URL(
+    "../../../app/flutter/rhythm_app/assets/assistant_controls.json",
+    import.meta.url,
+  );
+  assert.deepEqual(
+    JSON.parse(readFileSync(phone, "utf8")),
+    JSON.parse(readFileSync(worker, "utf8")),
+  );
+});
