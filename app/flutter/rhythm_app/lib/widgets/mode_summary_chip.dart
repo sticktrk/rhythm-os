@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// A mode-tinted summary chip: accent-washed fill and hairline, an icon +
 /// label header row, and a caller-supplied value area beneath it. Shared by

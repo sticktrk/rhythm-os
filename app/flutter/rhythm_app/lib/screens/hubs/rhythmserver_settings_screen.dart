@@ -2,7 +2,7 @@ import '../network/box_wifi_dialog.dart';
 import '../network/saved_wifi_screen.dart';
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:rhythm_core/rhythm_core.dart';
@@ -264,6 +264,7 @@ class _RhythmServerSettingsScreenState extends State<RhythmServerSettingsScreen>
         MaterialPageRoute(
             builder: (_) => AssistantAccessScreen(
                 api: local.authApi(),
+                attentionEvents: sync.connection.assistantAttentionEvents,
                 endpoint: Uri.parse('${local.baseUrl}/')
                     .resolve('api/assistant/mcp')
                     .toString(),

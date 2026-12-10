@@ -787,6 +787,8 @@ class HomeProvider extends ChangeNotifier {
         _repository.getHubsForHome(snapshot.home.id),
       );
       if (selectedHub == null) return null;
+      // Kept unawaited so a failure still reaches the caller, as before Dart 3.14 flagged it.
+      // ignore: unawaited_return_in_try_block
       return activateServerHub(selectedHub);
     } catch (e) {
       _error = 'Failed to enter home: $e';
@@ -1058,6 +1060,8 @@ class HomeProvider extends ChangeNotifier {
           'HomeProvider: reusing Home ${existingHome.home.id} for '
           'server hub ${serverInstanceId ?? '$host:$port'}',
         );
+        // Kept unawaited so a failure still reaches the caller, as before Dart 3.14 flagged it.
+        // ignore: unawaited_return_in_try_block
         return enterHome(existingHome);
       }
 

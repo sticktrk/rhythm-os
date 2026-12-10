@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../../../widgets/settings_row.dart';
 import '../../power_usage_screen.dart';
 

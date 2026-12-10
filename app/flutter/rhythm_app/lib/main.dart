@@ -5,7 +5,7 @@ import 'package:app_links/app_links.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:flutter/foundation.dart' show debugPrint, kDebugMode, kIsWeb;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:rhythm_core/rhythm_core.dart';
@@ -19,6 +19,7 @@ import 'api/hybrid_client.dart';
 import 'onboarding/screens/account_gate_screen.dart';
 import 'onboarding/screens/password_recovery_screen.dart';
 import 'services/auth_service.dart';
+import 'services/push_registration_service.dart';
 import 'services/apple_health_service.dart';
 import 'services/apple_health_sync_binding.dart';
 import 'services/apple_health_sync_controller.dart';
@@ -192,6 +193,7 @@ Future<RhythmStartupResult> initializeRhythmApp(
                   initializeAnalytics: false,
                 ).timeout(const Duration(seconds: 20)));
         debugPrint('Backend initialized with Supabase');
+        PushRegistrationService.instance.start(accountChanges: AuthService().authStateChanges);
         unawaited(_initializeAnalyticsInBackground());
       } catch (e) {
         initError =

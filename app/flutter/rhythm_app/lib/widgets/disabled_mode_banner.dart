@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Slim warning banner shown at the top of [AppShell] while autonomous light
 /// control ("Automatic Lighting") is off. Makes the paused state unmistakable

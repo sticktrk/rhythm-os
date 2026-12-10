@@ -1,5 +1,5 @@
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 import 'package:rhythm_core/rhythm_core.dart';
 import 'package:rhythm_sdk/rhythm_sdk.dart';
@@ -256,6 +256,7 @@ class _RhythmProHubControlsState extends State<RhythmProHubControls> {
     Navigator.of(context).push(MaterialPageRoute(
         builder: (_) => AssistantAccessScreen(
             api: local.authApi(),
+            attentionEvents: sync.connection.assistantAttentionEvents,
             endpoint:
                 Uri.parse('$url/').resolve('api/assistant/mcp').toString(),
             isCurrentTarget: sameTarget,

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Slim banner shown at the top of [AppShell] while the user is in the
 /// Virtual Experience. Makes the mode unmistakable and offers a single-tap

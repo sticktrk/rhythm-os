@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 List<String> lightingSettingsWarnings(Object? value) => (value is List ? value : const [])
     .whereType<String>()

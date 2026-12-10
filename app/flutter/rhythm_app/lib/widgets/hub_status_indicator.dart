@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import '../providers/hub_connection_provider.dart';
 
 /// Industrial control panel color palette.

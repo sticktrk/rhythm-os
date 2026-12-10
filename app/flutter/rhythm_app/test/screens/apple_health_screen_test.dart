@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rhythm_app/screens/settings/apple_health_screen.dart';
 import 'package:rhythm_app/services/apple_health_service.dart';

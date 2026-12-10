@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Warm coral used for physical light-delivery warnings on celestial surfaces.
 const lightDeliveryWarningColor = Color(0xFFFF6159);
