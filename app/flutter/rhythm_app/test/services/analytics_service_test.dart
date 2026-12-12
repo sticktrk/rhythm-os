@@ -25,6 +25,25 @@ void main() {
     BackendProvider.resetForTesting();
   });
 
+  test('voice requests record bounded outcomes without speech or room data', () async {
+    const journey = '12345678-1234-4234-8234-123456789012';
+    await analytics.logAssistantOpened(AssistantEntry.siri);
+    await analytics.logVoiceRequest(journey, cold: false);
+    await analytics.logVoiceRequest(journey, cold: false,
+        outcome: VoiceOutcome.acknowledged, latencyMs: 300);
+    await analytics.logVoiceRequest('private room name', cold: true);
+    expect(backend.events.map((e) => e.name), [
+      'assistant_opened', 'voice_request_submitted', 'voice_request_finished'
+    ]);
+    expect(backend.events.first.properties, {'source': 'siri'});
+    expect(backend.events.last.properties, {
+      'launch': 'warm', 'journey_id': journey, 'outcome': 'acknowledged', 'latency_ms': 300
+    });
+    analytics.resetForTesting();
+    await analytics.logVoiceRequest(journey, cold: true);
+    expect(backend.events, hasLength(3));
+  });
+
   test('HA Matter analytics accepts only bounded action and outcome labels',
       () async {
     await analytics.logHaMatterAction(action: 'pair', outcome: 'unknown');

@@ -148,6 +148,28 @@ void main() {
     await t.pumpAndSettle();
   }
 
+  testWidgets('resuming chat surfaces an external review without claiming it', (t) async {
+    await open(t);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    client.plan = {
+      'id': '1b9af27c-a109-4e92-94ed-bd6a7c6cc6b5',
+      'expires': DateTime.now().add(const Duration(minutes: 5)).millisecondsSinceEpoch,
+      'steps': [
+        {
+          'target': client.reference('r', 'a'),
+          'operation': 'adjust_room_brightness',
+          'arguments': {'delta_percent': 5},
+          'status': 'review'
+        }
+      ]
+    };
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pumpAndSettle();
+    expect(find.text('Apply reviewed steps'), findsOneWidget);
+    expect(client.calls.where((c) => c.$1 == 'claim'), isEmpty);
+    expect(calls.every((c) => c.$1 == 'explain_room_output'), isTrue);
+  });
+
   testWidgets(
       'the app opens the home agent and sends the first turn through it',
       (t) async {

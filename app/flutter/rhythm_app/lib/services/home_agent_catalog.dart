@@ -474,6 +474,38 @@ class HomeAgentCatalog {
     });
   }
 
+  /// Both chat and Siri offer only the capabilities in this turn's scope.
+  CustomerAction turn({
+    required String id,
+    required List<CustomerAction> messages,
+    required List<CustomerAction> context,
+    required String? selected,
+    bool? lookup,
+    bool surfaces = false,
+    CustomerAction? motion,
+  }) => {
+        'turn': id,
+        'messages': messages,
+        'targets': context,
+        if (context.any((row) => row.containsKey('configuration')))
+          'share_configuration': true,
+        if (modelContract(context) case final contract?) 'contract': contract,
+        if (_client.supportsOutcomeControls) 'outcomes': true,
+        if (lookup != null) 'room_lookup': lookup,
+        if (lookup == true && rooms.length == 1 && rooms.single.ref == selected)
+          'sole_room': true,
+        if (motion != null) 'motion': motion,
+        'selected': selected,
+        if (surfaces) 'surfaces': true,
+      };
+
+  String displayText(String answer) {
+    for (final target in targets.values) {
+      answer = answer.replaceAll(target.ref, targetLabel(target));
+    }
+    return answer;
+  }
+
   bool shareConfiguration;
 
   Future<List<CustomerAction>> context(String prompt, String? selected,

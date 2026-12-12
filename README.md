@@ -69,6 +69,24 @@ readings. Deployments that configure AI Gateway retain model requests and
 responses in that gateway's private logs under its retention policy.
 [Lighting assistant data and deployment](cloud/lighting-agent/README.md)
 
+### Ask Rhythm with Siri
+
+On an iPhone with iOS 16 or later, sign in to Rhythm Lighting, select your
+home and connect **AI Assistant**. Say **“Hey Siri, ask Rhythm Lighting.”**
+When Siri asks what you’d like, say **“Brighten the living room a little.”**
+You can also add the **Ask Rhythm** action to a personal shortcut and fill
+in a favorite request. Apple Home and Home Assistant are optional.
+
+Temporary brightness, warmth and power adjustments run without another
+confirmation. Siri may ask which room you mean or require you to unlock
+your phone. For a lasting change such as “Keep the living room brighter
+every evening,” open **AI Assistant** in Rhythm to review and approve it.
+
+Requests use the same cloud assistant as chat. Hosted chat saves the
+conversation and may finish after Siri stops listening. Check AI Assistant
+before repeating a request if you missed the result. With phone-executed
+chat, the iPhone also needs a reachable hub with verified owner access.
+
 ## Works with your lights
 
 Rhythm speaks to whatever you already own, and gives it all one language.

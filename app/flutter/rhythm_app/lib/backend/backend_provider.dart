@@ -68,6 +68,7 @@ class BackendProvider {
   static Future<void> initialize(
     BackendConfig config, {
     bool initializeAnalytics = true,
+    bool detectSessionInUri = true,
   }) async {
     if (_instance != null) {
       debugPrint(
@@ -90,6 +91,7 @@ class BackendProvider {
         auth = SupabaseAuthBackend(
           supabaseUrl: config.supabaseUrl!,
           supabaseAnonKey: config.supabaseAnonKey!,
+          detectSessionInUri: detectSessionInUri,
         );
       case BackendType.offline:
         auth = OfflineAuthBackend();

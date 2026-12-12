@@ -17,6 +17,7 @@ import 'auth_user.dart';
 class SupabaseAuthBackend implements AuthBackend {
   final String supabaseUrl;
   final String supabaseAnonKey;
+  final bool detectSessionInUri;
 
   SupabaseClient? _client;
   GoogleSignIn get _googleSignIn => GoogleSignIn.instance;
@@ -29,6 +30,7 @@ class SupabaseAuthBackend implements AuthBackend {
   SupabaseAuthBackend({
     required this.supabaseUrl,
     required this.supabaseAnonKey,
+    this.detectSessionInUri = true,
   });
 
   SupabaseClient get client {
@@ -43,6 +45,7 @@ class SupabaseAuthBackend implements AuthBackend {
     await Supabase.initialize(
       url: supabaseUrl,
       anonKey: supabaseAnonKey,
+      authOptions: FlutterAuthClientOptions(detectSessionInUri: detectSessionInUri),
     );
     _client = Supabase.instance.client;
 
