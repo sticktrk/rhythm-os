@@ -36,7 +36,7 @@ class HomeAgentChat extends StatefulWidget {
   State<HomeAgentChat> createState() => _HomeAgentChatState();
 }
 
-class _HomeAgentChatState extends State<HomeAgentChat> {
+class _HomeAgentChatState extends State<HomeAgentChat> with WidgetsBindingObserver {
   final _input = TextEditingController(), _scroll = ScrollController();
   final _messages = <({bool resident, String text, bool share})>[];
   int _shareHistoryFrom = 0;
@@ -75,11 +75,21 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _run(_open);
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Another device or Siri can leave a persistent plan for this resident.
+    if (state == AppLifecycleState.resumed && _catalog != null) {
+      unawaited(_run(_refresh));
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _input.dispose();
     _scroll.dispose();
     _tuning.dispose();
@@ -367,9 +377,9 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
         photo == null &&
         widget.client.supportsSurfaces &&
         catalog.canTuneRooms;
-    var turn = <String, dynamic>{
-      'turn': const Uuid().v4(),
-      'messages': [
+    var turn = catalog.turn(
+      id: const Uuid().v4(),
+      messages: [
         for (final m in history
             .skip((history.length - historySlots).clamp(0, history.length)))
           {
@@ -380,21 +390,12 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
           {'role': 'assistant', 'text': 'Which room did you mean?'},
         {'role': 'user', 'text': redacted}
       ],
-      'targets': context,
-      if (context.any((row) => row.containsKey('configuration')))
-        'share_configuration': true,
-      if (catalog.modelContract(context) case final contract?)
-        'contract': contract,
-      if (widget.client.supportsOutcomeControls) 'outcomes': true,
-      if (roomLookup != null) 'room_lookup': roomLookup,
-      if (roomLookup == true &&
-          catalog.rooms.length == 1 &&
-          catalog.rooms.single.ref == _focus)
-        'sole_room': true,
-      if (!scene && _motion != null) 'motion': _motion,
-      'selected': scene ? null : _focus,
-      if (surfaces) 'surfaces': true
-    };
+      context: context,
+      lookup: roomLookup,
+      motion: scene ? null : _motion,
+      selected: scene ? null : _focus,
+      surfaces: surfaces,
+    );
     _input.clear();
     setState(() {
       _photo = null;
@@ -424,29 +425,20 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
         final scoped = await catalog.context(inferred.ref, inferred.ref);
         if (!_live) return;
         _focus = inferred.ref;
-        turn = {
-          'turn': const Uuid().v4(),
-          'messages': turn['messages'],
-          'room_lookup': false,
-          if (widget.client.supportsOutcomeControls) 'outcomes': true,
-          'targets': scoped,
-          if (scoped.any((row) => row.containsKey('configuration')))
-            'share_configuration': true,
-          if (catalog.modelContract(scoped) case final contract?)
-            'contract': contract,
-          'selected': inferred.ref,
-          if (surfaces) 'surfaces': true
-        };
+        turn = catalog.turn(
+          id: const Uuid().v4(),
+          messages: turn['messages'],
+          lookup: false,
+          context: scoped,
+          selected: inferred.ref,
+          surfaces: surfaces,
+        );
         reply = await widget.client.call('turn', turn);
         if (!_live) return;
       }
       final answer = reply['text'];
       if (answer is String && answer.isNotEmpty) {
-        var visible = answer;
-        for (final t in catalog.targets.values) {
-          visible = visible.replaceAll(t.ref, catalog.targetLabel(t));
-        }
-        _add(visible, share: true);
+        _add(catalog.displayText(answer), share: true);
       }
       if (widget.client.supportsOutcomeControls && reply['outcome'] != null) {
         await _showOutcome(
@@ -925,20 +917,10 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
               outcome = res['status'] == 'queued' ? 'queued' : 'partial';
             } else if (res['room_id'] == preview.target.id &&
                 res['server_acknowledged'] == true) {
-              final lights = (res['light_readback'] as List? ?? [])
-                  .whereType<Map>()
-                  .where((l) => l['control_scope'] != 'outside_ha_selection')
-                  .toList();
-              final fresh = lights
-                  .where((l) =>
-                      l['verification'] == 'fresh_device_readback' &&
-                      l['observed'] is Map)
-                  .length;
-              outcome = lights.isNotEmpty && fresh == lights.length
-                  ? 'observed'
-                  : 'acknowledged';
+              final evidence = lightingEvidence(res);
+              outcome = evidence.outcome;
               _add(
-                  '${_catalog!.targetLabel(preview.target)}: the hub accepted the adjustment. Fresh readings from $fresh of ${lights.length} managed lights.');
+                  '${_catalog!.targetLabel(preview.target)}: the hub accepted the adjustment. Fresh readings from ${evidence.fresh} of ${evidence.total} managed lights.');
             }
           } catch (e) {
             if (e is DioException &&
