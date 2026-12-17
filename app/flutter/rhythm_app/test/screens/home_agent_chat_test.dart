@@ -12,6 +12,7 @@ import 'package:rhythm_app/services/customer_assistant_service.dart';
 import 'package:rhythm_app/services/home_agent_catalog.dart';
 import 'package:rhythm_app/services/home_agent_client.dart';
 import 'package:rhythm_app/services/lighting_chat_service.dart';
+import 'package:rhythm_app/services/siri_request_log.dart';
 import 'package:rhythm_app/widgets/assistant_chat_widgets.dart';
 import 'package:rhythm_sdk/rhythm_sdk.dart';
 
@@ -147,6 +148,26 @@ void main() {
     await t.tap(find.text(label));
     await t.pumpAndSettle();
   }
+
+  testWidgets('the iOS Siri log clears on back and never joins the conversation',
+      (t) async {
+    await open(t);
+    await t.tap(find.byTooltip('More options'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Siri request log'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Start logging'));
+    SiriRequestLog.received('Set the lights to', roomSelection: false)!
+        .finish('answered');
+    await t.pumpAndSettle();
+    expect(find.text('"Set the lights to"'), findsOneWidget);
+    await t.tap(find.byIcon(Icons.chevron_left_rounded));
+    await t.pumpAndSettle();
+    expect(find.text('AI Assistant'), findsOneWidget);
+    expect(find.textContaining('Set the lights to'), findsNothing);
+    expect(SiriRequestLog.received('after', roomSelection: false), isNull);
+    expect(client.calls.where((call) => call.$1 == 'turn'), isEmpty);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
   testWidgets('resuming chat surfaces an external review without claiming it', (t) async {
     await open(t);

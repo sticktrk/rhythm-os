@@ -14,6 +14,7 @@ import 'home_agent_client.dart';
 import 'lighting_chat_service.dart';
 import 'server_identity.dart';
 import 'settings_service.dart';
+import 'siri_request_log.dart';
 import 'voice_assistant.dart';
 
 /// The Runner invokes the existing Dart assistant whether or not a Flutter
@@ -39,8 +40,18 @@ class VoiceAssistantChannel {
       if (call.method != 'ask') throw MissingPluginException();
       final args = Map<String, dynamic>.from(call.arguments);
       final id = args['id'] as String;
-      final text = (args['text'] as String).trim();
+      // The native App Intent forwards its request verbatim. Capture that
+      // string before trimming, room resolution or input validation.
+      final original = args['text'] as String;
+      final request = SiriRequestLog.received(original,
+          roomSelection: args['room'] != null);
+      final text = original.trim();
       if (_active != null || text.isEmpty || text.length > 3200) {
+        request?.finish(_active != null
+            ? 'Busy'
+            : text.isEmpty
+                ? 'Empty request'
+                : 'Request too long');
         return {'text': 'Please try a short lighting request.'};
       }
       _active = id;
@@ -106,6 +117,7 @@ class VoiceAssistantChannel {
         final client = await HomeAgentClient.discover(home, instance, current);
         agent = client;
         if (client == null || !current()) return VoiceReply.unavailable;
+        client.siriRequest = request;
         if (!client.supportsRemoteChat) {
           hub = await LightingChatConnection(
                   baseUrl: target.endpoint.baseUrl,
@@ -128,6 +140,7 @@ class VoiceAssistantChannel {
       } finally {
         final cancelled = _active != id;
         if (!cancelled) _active = null;
+        request?.finish(cancelled ? 'Cancelled' : reply.outcome.name);
         agent?.close();
         hub?.close();
         unawaited(analytics.logVoiceRequest(journey,

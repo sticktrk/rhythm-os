@@ -18,6 +18,7 @@ import '../../services/lighting_chat_service.dart';
 import '../../widgets/assistant_chat_widgets.dart';
 import '../../widgets/assistant_day_comparison.dart';
 import '../../widgets/solar_orbit.dart' show CelestialColors;
+import 'siri_request_log_screen.dart';
 
 class HomeAgentChat extends StatefulWidget {
   const HomeAgentChat(
@@ -65,6 +66,7 @@ class _HomeAgentChatState extends State<HomeAgentChat> with WidgetsBindingObserv
   ({String roomId, String trialId, num? offset})? _trial;
   bool _busy = false;
   bool _designingScene = false;
+  bool _showSiriLog = false;
   bool get _live => mounted && widget.current();
   List<CustomerAction> get _steps => (_plan?['steps'] as List? ?? [])
       .whereType<Map>()
@@ -1185,6 +1187,11 @@ class _HomeAgentChatState extends State<HomeAgentChat> with WidgetsBindingObserv
 
   @override
   Widget build(BuildContext context) {
+    if (_showSiriLog) {
+      return SiriRequestLogScreen(
+          current: widget.current,
+          close: () => setState(() => _showSiriLog = false));
+    }
     final steps = _steps, plan = _plan, catalog = _catalog;
     String? label(AgentTarget? target) =>
         target == null ? null : catalog?.targetLabel(target);
@@ -1209,7 +1216,9 @@ class _HomeAgentChatState extends State<HomeAgentChat> with WidgetsBindingObserv
                   tooltip: 'More options',
                   icon: const Icon(Icons.more_horiz),
                   onSelected: (v) {
-                    if (v == 'configuration') {
+                    if (v == 'siri') {
+                      setState(() => _showSiriLog = true);
+                    } else if (v == 'configuration') {
                       _configurationSharing();
                     } else if (v == 'history') {
                       _historyMenu();
@@ -1222,6 +1231,9 @@ class _HomeAgentChatState extends State<HomeAgentChat> with WidgetsBindingObserv
                     }
                   },
                   itemBuilder: (_) => [
+                        if (SiriRequestLogScreen.available)
+                          const PopupMenuItem(
+                              value: 'siri', child: Text('Siri request log')),
                         if (catalog != null &&
                             (widget.client.supportsFullConfiguration ||
                                 catalog.documentPlans.isNotEmpty))

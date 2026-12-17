@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rhythm_app/services/home_agent_client.dart';
+import 'package:rhythm_app/services/siri_request_log.dart';
 
 void main() {
   final requests = <RequestOptions>[];
@@ -38,6 +39,42 @@ void main() {
         transport: http);
   });
   tearDown(() => client.close());
+
+  test('only a voice client records outgoing text from the actual request',
+      () async {
+    final log = SiriRequestLog(() => true)..start();
+    addTearDown(log.dispose);
+    final trace = SiriRequestLog.received('  Set Kitchen to blue ',
+        roomSelection: false)!;
+    response['remote_mcp_chat'] = true;
+    expect(await client.openSession(), isTrue);
+    await client.call('turn', {
+      'messages': [
+        {'role': 'user', 'text': 'unrelated chat'}
+      ]
+    });
+    expect(trace.outgoing, isEmpty);
+    client.siriRequest = trace;
+    const prompt = 'Set r_0123456789abcdef01234567 to blue';
+    for (final lookup in [true, false]) {
+      await client.call('turn', {
+        'voice_request': true,
+        'room_lookup': lookup,
+        'messages': [
+          {'role': 'assistant', 'text': 'unrelated reply'},
+          {'role': 'user', 'text': prompt}
+        ]
+      });
+      expect(requests.last.data['messages'].last['text'], trace.outgoing.last);
+    }
+    await client.call('status');
+    await client.sendRemote('fixture-id', 'Set Kitchen to blue', null);
+    expect(trace.outgoing, [prompt, prompt, requests.last.data['text']]);
+    expect(trace.original, '  Set Kitchen to blue ');
+    log.stop();
+    await client.sendRemote('later', 'another request', null);
+    expect(trace.outgoing, hasLength(3));
+  });
 
   test('whole-home batch support is negotiated on each open', () async {
     response['whole_home_adjustments'] = true;

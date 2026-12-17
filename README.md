@@ -101,6 +101,18 @@ conversation and may finish after Siri stops listening. Check AI Assistant
 before repeating a request if you missed the result. With phone-executed
 chat, the iPhone also needs a reachable hub with verified owner access.
 
+To check a phrase, open **AI Assistant → More options → Siri request log**
+on the iPhone handling the request. Tap **Start logging** and keep that
+screen open while using Ask Rhythm. Lighting commands still run.
+**From Siri** shows the text the shortcut supplied before any trimming.
+**To planner** shows each outgoing message. Room names can appear as
+private references. If the last word is missing in **From Siri**, it was
+already missing when the app received the request.
+
+The log holds up to five requests in memory on that phone. It clears when
+you leave the screen, stop logging or reach ten minutes. It records no
+audio and makes no additional uploads.
+
 ## Works with your lights
 
 Rhythm speaks to whatever you already own, and gives it all one language.
