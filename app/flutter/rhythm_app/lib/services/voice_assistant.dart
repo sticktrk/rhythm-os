@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:rhythm_sdk/rhythm_sdk.dart';
 import 'package:uuid/uuid.dart';
 
@@ -140,7 +141,7 @@ class VoiceAssistant {
 
   Future<VoiceReply> _local(
       LightingChatHub hub, String text, String id, String? roomRef) async {
-    final catalog = await HomeAgentCatalog.load(hub, client)
+    final catalog = await HomeAgentCatalog.load(hub, client, voice: true)
       ..shareConfiguration = false;
     VoiceReply clarify(List<AgentTarget> matches) {
       final choices = matches.isEmpty ? catalog.rooms : matches;
@@ -162,7 +163,12 @@ class VoiceAssistant {
     }
     final mentioned =
         catalog.targets.values.where((t) => prompt.contains(t.ref));
-    final whole = LightingChatHub.refersToWholeHome(prompt);
+    final beforeExclusions = prompt
+        .split(RegExp(LightingChatHub.exclusionPrefix, caseSensitive: false))
+        .first;
+    var whole = LightingChatHub.refersToWholeHome(prompt) ||
+        _allLights.hasMatch(LightingChatHub.words(beforeExclusions));
+    final outputs = <String, CustomerAction>{};
     final lookup = client.supportsRoomLookup &&
         selected == null &&
         mentioned.isEmpty &&
@@ -177,7 +183,42 @@ class VoiceAssistant {
     final messages = <CustomerAction>[
       {'role': 'user', 'text': prompt}
     ];
-    var scope = await catalog.context(prompt, focus);
+    final homeLookup =
+        lookup && focus == null && client.supportsWholeHomeAdjustments;
+    var scope = await catalog.context(prompt, focus, voiceWholeHome: whole);
+    Future<VoiceReply?> prepareHome() async {
+      final byRef = {for (final row in scope) row['ref']: row};
+      if (scope.isEmpty && LightingChatHub.hasExclusion(prompt)) {
+        return const VoiceReply(VoiceOutcome.unavailable,
+            'I couldn’t identify every room to leave out. No lights were changed.');
+      }
+      if (!catalog.rooms.every((r) => byRef.containsKey(r.ref)) ||
+          mentioned.any((t) =>
+              (t.kind == 'r' || t.kind == 'l') &&
+              byRef[t.ref]?['included'] == true)) {
+        return _incomplete;
+      }
+      final included = catalog.rooms
+          .where((r) => byRef[r.ref]!['included'] == true)
+          .toList();
+      if (included.isEmpty) return _incomplete;
+      await _eachRoom(included, (room) async {
+        final data = await _read(hub, room);
+        outputs[room.ref] = data;
+        final row = byRef[room.ref]!;
+        row['reading'] = lightingReading(data);
+        final tools = row['tools'] as List;
+        tools.removeWhere((op) =>
+            HomeAgentCatalog.voiceTools.contains(op) &&
+            (!_temporary(hub, op) || !_eligible(data, op)));
+      });
+      return null;
+    }
+
+    if (whole) {
+      final failure = await prepareHome();
+      if (failure != null) return failure;
+    }
     Future<CustomerAction> turn(String turnId, bool? lookup) {
       _check();
       return client.call(
@@ -187,6 +228,8 @@ class VoiceAssistant {
               messages: messages,
               context: scope,
               selected: focus,
+              voice: true,
+              wholeHome: whole || (homeLookup && lookup == true),
               lookup: lookup));
     }
 
@@ -197,7 +240,20 @@ class VoiceAssistant {
             : selected != null
                 ? false
                 : null);
-    if (lookup && reply['proposed'] == false && reply['room_query'] is String) {
+    if (homeLookup &&
+        reply['proposed'] == false &&
+        reply['select_home'] == true &&
+        reply['room_query'] == null) {
+      // Let the planner resolve phrases outside the common shortcuts. A
+      // lookup cannot execute anything. Collect the actual room set first.
+      whole = true;
+      scope = await catalog.context(prompt, null, voiceWholeHome: true);
+      final failure = await prepareHome();
+      if (failure != null) return failure;
+      reply = await turn(const Uuid().v4(), null);
+    } else if (lookup &&
+        reply['proposed'] == false &&
+        reply['room_query'] is String) {
       final matches = catalog.roomsMatching(reply['room_query']);
       if (matches.length != 1) return clarify(matches);
       focus = matches.single.ref;
@@ -209,12 +265,57 @@ class VoiceAssistant {
     if (reply['proposed'] != true) {
       return _answer(catalog.displayText(reply['text'] as String? ?? ''));
     }
-    return _apply(catalog, scope, CustomerAction.from(reply['plan']));
+    return _apply(catalog, scope, CustomerAction.from(reply['plan']),
+        whole ? outputs : null);
+  }
+
+  // Keep qualified requests such as "all the lights in the kitchen" local.
+  static final _allLights = RegExp(
+      r'^(?:please )?(?:(?:turn|switch) (?:on |off )?|dim |brighten |warm |cool |make |set )'
+      r'(?:all (?:the |my |our )?lights|every light)'
+      r'(?: (?:on|off|up|down|brighter|dimmer|warmer|cooler|red|green|blue|by|to|[0-9]+|percent|please|now))*$');
+
+  static const _incomplete = VoiceReply(VoiceOutcome.unavailable,
+      'I couldn’t cover the whole home. No lights were changed. Try a smaller group of rooms.');
+
+  // Bound concurrent LAN requests independently of the size of the home.
+  Future<void> _eachRoom<T>(
+      List<T> rooms, Future<void> Function(T) visit) async {
+    for (var i = 0; i < rooms.length; i += 4) {
+      _check();
+      await Future.wait(rooms.skip(i).take(4).map(visit));
+    }
+  }
+
+  Future<CustomerAction> _read(LightingChatHub hub, AgentTarget room) async {
+    final output = await hub.call('explain_room_output', {'room_id': room.id});
+    if (output['room_id'] != room.id || output['light_readback'] is! List) {
+      throw StateError('Room changed');
+    }
+    return output;
+  }
+
+  bool _eligible(CustomerAction output, String op) {
+    final lights = (output['light_readback'] as List).whereType<Map>().where(
+        (l) =>
+            l['light_id'] is String &&
+            l['control_scope'] != 'outside_ha_selection');
+    if (lights.isEmpty || output['light_breaker_enabled'] == false) {
+      return false;
+    }
+    if (op == 'control_room_power') return true;
+    if (output['adaptation_enabled'] == false) return false;
+    if (op == 'adjust_room_warmth' &&
+        lights.every((l) => l['warmth_capability'] == 'unsupported')) {
+      return false;
+    }
+    return (op != 'adjust_room_brightness' && op != 'adjust_room_warmth') ||
+        output['state'] == 'active';
   }
 
   bool _temporary(LightingChatHub hub, String id) {
     final op = hub.contract?.operation(id);
-    return LightingProposal.supported.contains(id) &&
+    return HomeAgentCatalog.voiceTools.contains(id) &&
         op != null &&
         op.tier == RhythmAssistantTier.temporaryLightOutput &&
         op.effect == 'temporary_light_output' &&
@@ -226,8 +327,11 @@ class VoiceAssistant {
         !op.physicalConfirmationRequired;
   }
 
-  Future<VoiceReply> _apply(HomeAgentCatalog catalog,
-      List<CustomerAction> scope, CustomerAction plan) async {
+  Future<VoiceReply> _apply(
+      HomeAgentCatalog catalog,
+      List<CustomerAction> scope,
+      CustomerAction plan,
+      Map<String, CustomerAction>? outputs) async {
     final planId = plan['id'] as String;
     final expires = plan['expires'] as int;
     final steps =
@@ -237,7 +341,9 @@ class VoiceAssistant {
     final reviews = <AgentReview>[];
     // Validate the entire proposal before even preparing its first step.
     bool expired() => expires <= DateTime.now().millisecondsSinceEpoch;
-    if (steps.isEmpty || steps.length > 8 || expired()) {
+    final batch = client.supportsWholeHomeAdjustments &&
+        (outputs != null || steps.length > 1);
+    if (steps.isEmpty || steps.length > scope.length || expired()) {
       return VoiceReply.unavailable;
     }
     for (final step in steps) {
@@ -253,11 +359,39 @@ class VoiceAssistant {
               (t['tools'] as List).contains(op))) {
         return VoiceReply.unavailable;
       }
-      final review = await catalog.review(step, client.instance, planId);
+    }
+    if (outputs != null) {
+      final op = steps.first['operation'];
+      final requiredRooms = outputs.keys
+          .where((ref) => scope
+              .any((t) => t['ref'] == ref && (t['tools'] as List).contains(op)))
+          .toSet();
+      if (steps.any((s) =>
+              s['operation'] != op ||
+              (batch &&
+                  op != HomeAgentCatalog.scenePreview &&
+                  !mapEquals(s['arguments'] as Map,
+                      steps.first['arguments'] as Map))) ||
+          requiredRooms.length != used.length ||
+          !used.containsAll(requiredRooms)) {
+        // An older planner may propose just the first eight rooms. Discard only
+        // this fresh temporary plan so the next request is not blocked.
+        await client.call('cancel', {'plan': planId});
+        return _incomplete;
+      }
+    }
+    for (final step in steps) {
+      final review = await catalog.review(step, client.instance, planId,
+          initialOutput: outputs?[step['target']]);
       final lights = review.proof['targets'];
       if (lights is! List || lights.isEmpty) return VoiceReply.unavailable;
       reviews.add(review);
     }
+    if (batch) {
+      return _applyHome(catalog, steps, reviews, planId, expired,
+          outputs?.length ?? steps.length);
+    }
+    final outcomes = <String>[];
     for (final (i, preview) in reviews.indexed) {
       _check();
       if (expired()) return interrupted;
@@ -279,25 +413,12 @@ class VoiceAssistant {
         });
         return interrupted;
       }
-      _dispatched = true;
-      var outcome = 'uncertain';
-      try {
-        final result = await hub.call(fresh.operation, fresh.arguments);
-        if (result['room_id'] == fresh.target.id &&
-            result['server_acknowledged'] == true) {
-          outcome = lightingEvidence(result).outcome;
-        }
-      } on DioException catch (e) {
-        if (const [400, 401, 403, 404, 409].contains(e.response?.statusCode)) {
-          outcome = 'rejected';
-        }
-      } catch (_) {
-        // A lost response may have changed the lights. Record it once.
-      }
+      final outcome = await _dispatch(hub, fresh);
+      outcomes.add(outcome);
       await client.call('receipt',
           {'plan': planId, 'index': i, 'claim': nonce, 'outcome': outcome});
       if (outcome != 'acknowledged' && outcome != 'observed') {
-        if (i > 0) {
+        if (i > 0 || outcome == 'partial') {
           return const VoiceReply(VoiceOutcome.partial,
               'Only part of the request was verified. Check AI Assistant.');
         }
@@ -306,6 +427,9 @@ class VoiceAssistant {
                 'The hub rejected that adjustment. Check the room in Rhythm.')
             : VoiceReply.uncertain;
       }
+    }
+    if (outputs != null) {
+      return _homeReply(outcomes, outputs.length);
     }
     final rooms = reviews.map((r) => catalog.targetLabel(r.target)).join(', ');
     final first = reviews.first;
@@ -317,5 +441,107 @@ class VoiceAssistant {
     }
     return VoiceReply(VoiceOutcome.acknowledged,
         'The hub accepted the lighting change for $rooms.');
+  }
+
+  Future<String> _dispatch(LightingChatHub hub, AgentReview fresh) async {
+    _dispatched = true;
+    var outcome = 'uncertain';
+    try {
+      final result = await hub.call(fresh.operation, fresh.arguments);
+      if (result['room_id'] == fresh.target.id &&
+          result['server_acknowledged'] == true) {
+        final unresolved = result['unresolved_node_ids'];
+        outcome = unresolved is List && unresolved.isNotEmpty
+            ? 'partial'
+            : lightingEvidence(result).outcome;
+      }
+    } on DioException catch (e) {
+      if (const [400, 401, 403, 404, 409].contains(e.response?.statusCode)) {
+        outcome = 'rejected';
+      }
+    } catch (_) {
+      // A lost response may have changed the lights. Record it once.
+    }
+    return outcome;
+  }
+
+  Future<VoiceReply> _applyHome(
+      HomeAgentCatalog catalog,
+      List<CustomerAction> steps,
+      List<AgentReview> reviews,
+      String planId,
+      bool Function() expired,
+      int requested) async {
+    final key = {
+      'plan': planId,
+      'batch': [
+        for (final review in reviews) {'digest': review.digest}
+      ]
+    };
+    _check();
+    if (expired()) return interrupted;
+    await client.call('prepare', key);
+    // Revalidate every room before consuming any execution permission.
+    var changed = false;
+    await _eachRoom(reviews.indexed.toList(), (entry) async {
+      final (i, preview) = entry;
+      final output = await _read(catalog.hub, preview.target);
+      if (!_eligible(output, preview.operation)) {
+        changed = true;
+        return;
+      }
+      final fresh = await catalog.review(steps[i], client.instance, planId,
+          initialOutput: output);
+      if (fresh.digest != preview.digest) changed = true;
+    });
+    _check();
+    if (changed || expired()) {
+      await client.call('cancel', {'plan': planId});
+      return _incomplete;
+    }
+    final claims = (await client.call('claim', key))['claims'];
+    if (claims is! List ||
+        claims.length != reviews.length ||
+        claims.any((c) => c is! String || c.isEmpty) ||
+        claims.toSet().length != claims.length) {
+      return interrupted;
+    }
+    final outcomes = List.filled(reviews.length, 'rejected');
+    await _eachRoom(reviews.indexed.toList(), (entry) async {
+      final (i, preview) = entry;
+      if (!expired()) outcomes[i] = await _dispatch(catalog.hub, preview);
+    });
+    await client.call('receipt', {
+      'plan': planId,
+      'batch': [
+        for (final (i, outcome) in outcomes.indexed)
+          {'claim': claims[i], 'outcome': outcome}
+      ]
+    });
+    return _homeReply(outcomes, requested);
+  }
+
+  VoiceReply _homeReply(List<String> outcomes, int requested) {
+    final accepted =
+        outcomes.where((o) => o == 'acknowledged' || o == 'observed').length;
+    if (accepted == 0) {
+      if (outcomes.contains('partial')) {
+        return const VoiceReply(VoiceOutcome.partial,
+            'The hub couldn’t reach every light. Check the rooms in Rhythm.');
+      }
+      if (outcomes.contains('uncertain')) return VoiceReply.uncertain;
+      return const VoiceReply(
+          VoiceOutcome.rejected, 'The hub rejected the whole-home change.');
+    }
+    final skipped = requested - outcomes.length;
+    final missing = outcomes.length - accepted;
+    return VoiceReply(
+        accepted == requested
+            ? VoiceOutcome.acknowledged
+            : VoiceOutcome.partial,
+        'The hub accepted the change for $accepted of $requested rooms.'
+        '${skipped > 0 ? ' Rhythm skipped $skipped that couldn’t take this adjustment.' : ''}'
+        '${missing > 0 ? ' I couldn’t confirm $missing.' : ''}'
+        '${outcomes.contains("acknowledged") ? ' I couldn’t verify every light.' : ''}');
   }
 }

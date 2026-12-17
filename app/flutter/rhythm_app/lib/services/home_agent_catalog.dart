@@ -36,6 +36,8 @@ class AgentReview {
 }
 
 class HomeAgentCatalog {
+  static const scenePreview = 'preview_room_scene_draft';
+  static const voiceTools = {...LightingProposal.supported, scenePreview};
   HomeAgentCatalog._(this.hub, this.targets, this.generatedSceneTarget,
       this._savedScenes, this._savedSchedules, this.documentPlans, this._client)
       : shareConfiguration = _client.supportsFullConfiguration;
@@ -228,7 +230,8 @@ class HomeAgentCatalog {
   }
 
   static Future<HomeAgentCatalog> load(
-      LightingChatHub hub, HomeAgentClient client) async {
+      LightingChatHub hub, HomeAgentClient client,
+      {bool voice = false}) async {
     final targets = <String, AgentTarget>{};
     final savedScenes = <String, CustomerAction>{};
     final savedSchedules = <String, CustomerAction>{};
@@ -251,8 +254,15 @@ class HomeAgentCatalog {
       add('h', client.instance, 'This installation', homeOps);
     }
     for (final r in hub.rooms) {
-      add('r', r.id, r.name.trim().isEmpty ? 'Unnamed room' : r.name.trim(),
-          {...hub.tools, ...available('r')});
+      add('r', r.id, r.name.trim().isEmpty ? 'Unnamed room' : r.name.trim(), {
+        ...hub.tools,
+        ...available('r'),
+        if (voice &&
+            client.supportsWholeHomeAdjustments &&
+            hub.contract?.operation(scenePreview)?.tier ==
+                RhythmAssistantTier.temporaryLightOutput)
+          scenePreview,
+      });
     }
     for (final n
         in hub.nodes.where((n) => n.kind == RhythmNodeKind.motionSensor)) {
@@ -482,15 +492,22 @@ class HomeAgentCatalog {
     required String? selected,
     bool? lookup,
     bool surfaces = false,
+    bool voice = false,
+    bool wholeHome = false,
     CustomerAction? motion,
-  }) => {
+  }) =>
+      {
         'turn': id,
         'messages': messages,
         'targets': context,
         if (context.any((row) => row.containsKey('configuration')))
           'share_configuration': true,
         if (modelContract(context) case final contract?) 'contract': contract,
-        if (_client.supportsOutcomeControls) 'outcomes': true,
+        if (!voice && _client.supportsOutcomeControls) 'outcomes': true,
+        if (voice && _client.supportsWholeHomeAdjustments)
+          'voice_request': true,
+        if (wholeHome && _client.supportsWholeHomeAdjustments)
+          'whole_home_adjustments': true,
         if (lookup != null) 'room_lookup': lookup,
         if (lookup == true && rooms.length == 1 && rooms.single.ref == selected)
           'sole_room': true,
@@ -509,10 +526,10 @@ class HomeAgentCatalog {
   bool shareConfiguration;
 
   Future<List<CustomerAction>> context(String prompt, String? selected,
-      [Map<String, dynamic>? motion]) async {
+      {Map<String, dynamic>? motion, bool voiceWholeHome = false}) async {
     final mentioned =
         targets.values.where((t) => prompt.contains(t.ref)).toList();
-    final whole = LightingChatHub.refersToWholeHome(prompt);
+    final whole = voiceWholeHome || LightingChatHub.refersToWholeHome(prompt);
     const refPattern = r'[rscmhlbp]_[a-f0-9]{24}';
     final exclusions = RegExp(
         LightingChatHub.exclusionPrefix +
@@ -522,20 +539,32 @@ class HomeAgentCatalog {
             refPattern +
             r')*)',
         caseSensitive: false);
+    final groups = exclusions.allMatches(prompt).toList();
     final excluded = {
-      for (final group in exclusions.allMatches(prompt))
+      for (final group in groups)
         for (final match in RegExp(refPattern).allMatches(group[1]!)) match[0]
     };
     final hasExclusion =
         excluded.isNotEmpty || LightingChatHub.hasExclusion(prompt);
+    if (voiceWholeHome &&
+        hasExclusion &&
+        (groups.length != 1 ||
+            !RegExp(r'^(?:\s+(?:alone|unchanged|as is|out|please))?[.!?,\s]*$',
+                    caseSensitive: false)
+                .hasMatch(prompt.substring(groups.single.end)) ||
+            excluded.any((ref) => targets[ref]?.kind != 'r'))) {
+      // An unknown second exclusion must never turn into an included room.
+      return [];
+    }
     final candidates = {
       ...mentioned,
+      if (voiceWholeHome) ...rooms,
       ...targets.values.where((t) =>
           t.ref == selected ||
           t.ref == motion?['sensor'] ||
           t.ref == motion?['room']),
       ...targets.values
-    }.take(48);
+    }.take(voiceWholeHome && rooms.length > 48 ? rooms.length : 48);
     final result = <CustomerAction>[];
     var remainingBytes = 128 * 1024;
     Future<_LightingSettings>? currentSettings;
@@ -569,7 +598,9 @@ class HomeAgentCatalog {
       CustomerAction? room, profile;
       CustomerAction reading = {};
       CustomerAction configuration = {};
-      if (t.kind == 'r' &&
+      // Whole-home voice reads all included rooms together before inference.
+      if (!voiceWholeHome &&
+          t.kind == 'r' &&
           inScope &&
           result.where((r) => r.containsKey('reading')).length < 8) {
         final data = await hub.call('explain_room_output', {'room_id': t.id});
@@ -897,7 +928,8 @@ class HomeAgentCatalog {
   }
 
   Future<AgentReview> review(
-      CustomerAction step, String instance, String journey) async {
+      CustomerAction step, String instance, String journey,
+      {CustomerAction? initialOutput}) async {
     final target = step['target'] == generatedSceneTarget?.ref
         ? generatedSceneTarget
         : targets[step['target']];
@@ -913,10 +945,8 @@ class HomeAgentCatalog {
     late String description, operation;
     String? title, detail;
     CustomerAction? comparison;
-    if (LightingProposal.supported.contains(op)) {
-      final p = LightingProposal.parse(
-          {'operation': op, 'arguments': args}, target.tools);
-      final current =
+    if (voiceTools.contains(op)) {
+      final current = initialOutput ??
           await hub.call('explain_room_output', {'room_id': target.id});
       if (current['room_id'] != target.id) throw StateError('Room changed');
       final lights =
@@ -926,10 +956,22 @@ class HomeAgentCatalog {
         throw StateError('Room is managed externally');
       }
       operation = op;
-      dispatch = {'room_id': target.id, ...p.arguments};
-      description = '${target.name} · ${p.label}. ${p.detail}';
-      title = p.label;
-      detail = p.detail;
+      if (op == scenePreview) {
+        // Build a temporary definition locally. Never accept scene IDs,
+        // target overrides, saved bindings or individual lamp IDs from a model.
+        final scene = _generatedScene(journey, args)..remove('extensions');
+        dispatch = {'room_id': target.id, 'scene': scene};
+        title = 'Preview ${scene['name']}';
+        detail =
+            'Temporary palette at ${args['brightness_percent']}% for one minute.';
+      } else {
+        final p = LightingProposal.parse(
+            {'operation': op, 'arguments': args}, target.tools);
+        dispatch = {'room_id': target.id, ...p.arguments};
+        title = p.label;
+        detail = p.detail;
+      }
+      description = '${target.name} · $title. $detail';
       proof = {
         'targets': [
           for (final light in lights)

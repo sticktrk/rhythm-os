@@ -2,6 +2,12 @@ import { lightingTools } from "../../../tools/app/supabase/functions/customer-as
 import type { Contract } from "./contract.ts";
 import { outcomeSettings, tuningSettings } from "./surface.ts";
 
+// Only a phone that advertises the temporary scene operation can turn a
+// small validated palette into a hub scene. The model never writes a scene ID.
+export const scenePreview = "preview_room_scene_draft";
+export const temporaryOperation = (id: string) =>
+  id === scenePreview || Object.hasOwn(lightingTools, id);
+
 type Shape = Record<string, unknown>;
 const object = (properties: Record<string, Shape | boolean>) => ({
   type: "object",
@@ -77,7 +83,9 @@ export function replyFormat(options: {
   draft: boolean;
   surfaces: boolean;
   outcomes: boolean;
+  wholeHome?: boolean;
   lookup: boolean;
+  homeLookup?: boolean;
   targets: { ref: string; tools: string[] }[];
   contract?: Contract;
   reads?: { target: string; operation: string }[];
@@ -123,7 +131,8 @@ export function replyFormat(options: {
     let args: Shape;
     if (advertised.has(id)) {
       continue;
-    } else if (descriptor) args = object(descriptor.fields);
+    } else if (id === scenePreview) args = palette;
+    else if (descriptor) args = object(descriptor.fields);
     else if (id === "plan_home_scene_edit") args = object({});
     else if (id === "plan_light_schedule_edit")
       args = object({
@@ -136,7 +145,7 @@ export function replyFormat(options: {
     variants.push(
       object({
         operation: choice([id]),
-        target: choice(targets),
+        target: choice(temporaryOperation(id) && options.wholeHome ? ["all_eligible_rooms"] : targets),
         arguments: args,
       }),
     );
@@ -146,7 +155,7 @@ export function replyFormat(options: {
     steps: variants.length
       ? {
           type: "array",
-          maxItems: 8,
+          maxItems: options.targets.length,
           items: variants.length === 1 ? variants[0] : { anyOf: variants },
         }
       : { type: "array", maxItems: 0, items: string },
@@ -165,6 +174,7 @@ export function replyFormat(options: {
       object({ component: choice(outcomeSettings), target: string }),
     );
   if (options.lookup) properties.room_query = nullable(string);
+  if (options.homeLookup) properties.select_home = { type: "boolean" };
   if (options.surfaces)
     properties.surface = nullable(
       object({

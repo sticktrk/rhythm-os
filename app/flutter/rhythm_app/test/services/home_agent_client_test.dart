@@ -39,6 +39,15 @@ void main() {
   });
   tearDown(() => client.close());
 
+  test('whole-home batch support is negotiated on each open', () async {
+    response['whole_home_adjustments'] = true;
+    expect(await client.openSession(), isTrue);
+    expect(client.supportsWholeHomeAdjustments, isTrue);
+    response.remove('whole_home_adjustments');
+    expect(await client.openSession(), isTrue);
+    expect(client.supportsWholeHomeAdjustments, isFalse);
+  });
+
   test('text and photos use the OpenAI protocol; progress survives a rollback',
       () async {
     expect(await client.openSession(), isTrue);

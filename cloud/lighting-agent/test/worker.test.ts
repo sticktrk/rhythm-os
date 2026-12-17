@@ -91,6 +91,11 @@ test("resident turns, image evidence, two-phone claims, lost replies and erasure
                     /^data:image\/jpeg;base64,/,
                   );
                   decision = { text: "Lighting advice", steps: [] };
+                } else if (message.content === "Dim the whole house") {
+                  decision = {
+                    text: "Dim the home",
+                    steps: [{ ...roomSteps[0], target: "all_eligible_rooms" }],
+                  };
                 } else if (message.content === roomRequest) {
                   decision = {
                     text: "",
@@ -409,6 +414,45 @@ test("resident turns, image evidence, two-phone claims, lost replies and erasure
     assert.doesNotMatch(progress, /room_query|room_lookup|potting room/);
     assert.ok(!progress.includes(roomRequest));
     assert.equal(modelCalls, 4); // One inference each for the room plan, photo, scene draft, and room lookup.
+    assert.equal(opened.whole_home_adjustments, true);
+    const targets = Array.from({ length: 16 }, (_, i) => ({
+      ref: "r_" + i.toString(16).padStart(24, "0"),
+      included: true,
+      tools: ["adjust_room_brightness"],
+    }));
+    res = await post("turn", {
+      turn: crypto.randomUUID(),
+      messages: [{ role: "user", text: "Dim the whole house" }],
+      targets,
+      whole_home_adjustments: true,
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    const house = ((await res.json()) as any).plan;
+    assert.equal(house.steps.length, targets.length);
+    const batch = targets.map((_, i) => ({ digest: i.toString(16).repeat(64) }));
+    const key = { plan: house.id, batch };
+    assert.equal((await post("prepare", key)).status, 200);
+    const stale = structuredClone(key);
+    stale.batch[15].digest = "a".repeat(64);
+    assert.equal((await post("claim", stale)).status, 409);
+    // A failure at the very last step must not consume any earlier claims.
+    const claims = await Promise.all([post("claim", key), post("claim", key)]);
+    assert.deepEqual(claims.map((r) => r.status).sort(), [200, 409]);
+    const nonces = ((await claims.find((r) => r.ok)!.json()) as any).claims as string[];
+    assert.equal(new Set(nonces).size, 16);
+    const receipt = { plan: house.id, batch: nonces.map((claim, i) =>
+      ({ claim, outcome: i === 1 ? "uncertain" : "acknowledged" })) };
+    const wrong = structuredClone(receipt);
+    wrong.batch[15].claim = nonces[0];
+    assert.equal((await post("receipt", wrong)).status, 409);
+    const pending = ((await (await post("status")).json()) as any).plan.steps;
+    assert.ok(pending.every((s: any) => s.status === "claimed" && !s.nonce));
+    const received = await post("receipt", receipt);
+    assert.equal(received.status, 200);
+    const repeated = await post("receipt", receipt);
+    assert.equal(((await repeated.json()) as any).revision, ((await received.json()) as any).revision);
+    const recorded = ((await (await post("status")).json()) as any).plan.steps;
+    assert.deepEqual(recorded.map((s: any) => s.status), receipt.batch.map((r) => r.outcome));
     assert.equal((await post("forget")).status, 200);
     await new Promise((resolve) => setTimeout(resolve, 120));
     assert.equal((await post("status")).status, 410);

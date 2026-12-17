@@ -868,3 +868,115 @@ test("the gateway receives photo payloads and correlates each call of a read fol
   }, undefined, trace);
   assert.equal(calls, 2);
 });
+
+test("one explicit home adjustment covers all eligible rooms, never a model subset", async () => {
+  const op = "control_room_power";
+  const rooms = Array.from({ length: 17 }, (_, i) => ({
+    ref: "r_" + i.toString(16).padStart(24, "0"),
+    included: i !== 0,
+    tools: i === 0 ? [] : [op],
+  }));
+  const home = turnSchema.parse({
+    turn: crypto.randomUUID(),
+    messages: [{ role: "user", text: "Turn the lights off everywhere except the hall" }],
+    whole_home_adjustments: true,
+    targets: rooms,
+  });
+  const action = step("all_eligible_rooms", op, { power: "off" });
+  const decision = await plan(modelReply({ text: "", steps: [action] }, (body) => {
+    assert.match(String(body.input[0].content), /all_eligible_rooms/);
+    const { schema } = (body as any).text.format;
+    assert.deepEqual(schema.properties.steps.items.properties.target.enum, ["all_eligible_rooms"]);
+  }), home);
+  assert.deepEqual(decision.steps, rooms.slice(1).map(({ ref }) =>
+    step(ref, op, { power: "off" })));
+  assert.throws(() => validateSteps(decision.steps.slice(0, 8), home));
+  assert.throws(() => validateSteps([action, action], home));
+  assert.throws(() => validateSteps([{ ...action, arguments: { power: "toggle" } }], home));
+  assert.throws(() => validateSteps([{ ...action, operation: "plan_home_scene_edit" }], home));
+  const legacy = { ...home, whole_home_adjustments: undefined };
+  assert.throws(() => validateSteps([action], legacy));
+  assert.deepEqual(validateSteps(decision.steps, legacy), decision.steps);
+  const individual = await plan(modelReply({ text: "", steps: decision.steps }, (body) => {
+    const { schema } = (body as any).text.format;
+    assert.ok(schema.properties.steps.maxItems >= 16);
+  }), legacy);
+  assert.deepEqual(individual.steps, decision.steps);
+});
+
+test("room lookup can also select the home without authorizing a write", async () => {
+  const query = turnSchema.parse({
+    turn: crypto.randomUUID(),
+    messages: [{ role: "user", text: "Switch everything off" }],
+    whole_home_adjustments: true,
+    room_lookup: true,
+    targets: [{ ref: room, included: false, tools: [] }],
+  });
+  const choice = { text: "", steps: [], select_home: true };
+  assert.deepEqual(await plan(modelReply(choice, (body) => {
+    assert.match(String(body.input[0].content), /select_home/);
+    const { properties } = (body as any).text.format.schema;
+    assert.ok(properties.select_home && properties.room_query);
+    assert.equal(properties.steps.maxItems, 0);
+  }), query), choice);
+  await assert.rejects(plan(modelReply({ ...choice, room_query: "Kitchen" }), query),
+    /invalid_home_lookup/);
+  await assert.rejects(plan(modelReply(choice), { ...query, whole_home_adjustments: undefined }),
+    /invalid_home_lookup/);
+  await assert.rejects(plan(modelReply(choice), { ...query, room_lookup: false }),
+    /invalid_home_lookup/);
+});
+
+test("a home with more rooms than the usual context stays intact", () => {
+  const targets = Array.from({ length: 65 }, (_, i) => ({
+    ref: "r_" + i.toString(16).padStart(24, "0"),
+    included: true, tools: ["control_room_power"],
+  }));
+  const request = turnSchema.parse({ ...turn, targets, whole_home_adjustments: true });
+  const group = step("all_eligible_rooms", "control_room_power", { power: "off" });
+  assert.equal(validateSteps([group], request).length, targets.length);
+});
+
+test("voice themes create a temporary palette across eligible rooms without a saved scene", async () => {
+  const op = "preview_room_scene_draft";
+  const targets = Array.from({ length: 17 }, (_, i) => ({
+    ref: "r_" + i.toString(16).padStart(24, "0"),
+    included: i !== 2,
+    tools: i === 2 ? [] : [op],
+  }));
+  const theme = turnSchema.parse({
+    turn: crypto.randomUUID(), voice_request: true, whole_home_adjustments: true,
+    messages: [{ role: "user", text: "Give the house an autumn glow" }],
+    targets,
+  });
+  const args = {
+    color_1: "#EE6622", color_2: "#FFCC77", color_3: "#B21824", color_4: null,
+    brightness_percent: 55,
+  };
+  const request = { operation: op, target: "all_eligible_rooms", arguments: args };
+  const result = await plan(modelReply({ text: "A warm autumn palette.", steps: [request] }, (body) => {
+    const instructions = String(body.input[0].content);
+    assert.match(instructions, /Do not pose a follow-up question/);
+    assert.doesNotMatch(instructions, /A proposal is reviewed on the phone/);
+    const shape = (body as any).text.format.schema.properties.steps.items.properties;
+    assert.deepEqual(shape.target.enum, ["all_eligible_rooms"]);
+    assert.deepEqual(shape.arguments.required, Object.keys(args));
+  }), theme);
+  assert.equal(result.steps.length, 16);
+  assert.deepEqual(result.steps.map(s => s.target), targets.filter(t => t.included).map(t => t.ref));
+  for (const [i,s] of result.steps.entries()) {
+    assert.equal(s.operation, op);
+    const colors = [args.color_1, args.color_2, args.color_3];
+    assert.deepEqual(s.arguments, {
+      color_1: colors[i % 3], color_2: colors[(i + 1) % 3], color_3: colors[(i + 2) % 3],
+      brightness_percent: 55,
+    });
+  }
+  for (const invalid of [
+    { color_1: "not a color" }, { brightness_percent: 0 }, { color_2: args.color_1 },
+    { scene: { id: "saved" } }, { room_id: "another" },
+  ]) {
+    assert.throws(() => validateSteps([{...request, arguments:{...args,...invalid}}], theme));
+  }
+  assert.throws(() => validateSteps([request], {...theme, voice_request: undefined}));
+});

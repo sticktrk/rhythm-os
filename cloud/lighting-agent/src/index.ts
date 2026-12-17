@@ -92,6 +92,9 @@ type RequestTrace = {
   plan_id?: string;
   step?: number;
   step_outcome?: string;
+  room_count?: number;
+  acknowledged_rooms?: number;
+  observed_rooms?: number;
   duplicate?: boolean;
 };
 
@@ -267,6 +270,7 @@ async function route(req: Request, env: Env, trace: RequestTrace | undefined) {
             document_plans: true,
             full_configuration: true,
             outcome_controls: true,
+            whole_home_adjustments: true,
             scene_drafts: true,
             room_lookup: true,
             surfaces: true,
@@ -315,6 +319,16 @@ async function route(req: Request, env: Env, trace: RequestTrace | undefined) {
       trace.step = body.index;
     const reply = await agent.control(session, op, body);
     if (reply.code === 200) {
+      if (Array.isArray(body.batch) && ["prepare", "claim", "receipt"].includes(op)) {
+        trace.room_count = body.batch.length;
+        if (op === "receipt") {
+          const plan = [reply.data.plan, ...(reply.data.history ?? [])]
+            .find((item) => item?.id === body.plan);
+          const steps = plan?.steps ?? [];
+          trace.acknowledged_rooms = steps.filter((s) => s.status === "acknowledged").length;
+          trace.observed_rooms = steps.filter((s) => s.status === "observed").length;
+        }
+      }
       if (op === "prepare") trace.step_outcome = "prepared";
       if (op === "claim") trace.step_outcome = "claimed";
       if (op === "cancel") trace.step_outcome = "cancelled";
@@ -360,6 +374,7 @@ async function route(req: Request, env: Env, trace: RequestTrace | undefined) {
               text: decision.text,
               proposed: decision.steps.length > 0,
               room_query: decision.room_query,
+              select_home: decision.select_home,
               ...(decision.outcome ? { outcome: decision.outcome } : {}),
               ...(decision.surface
                 ? { a2ui: expandSurface(decision.surface, turn.turn) }

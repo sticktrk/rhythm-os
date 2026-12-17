@@ -321,7 +321,7 @@ class _HomeAgentChatState extends State<HomeAgentChat> with WidgetsBindingObserv
         }
         final draft = design ? catalog.generatedSceneTarget : null;
         final context = draft == null
-            ? await catalog.context(redacted, _focus, _motion)
+            ? await catalog.context(redacted, _focus, motion: _motion)
             : [_sceneContext(draft, 'plan_generated_home_scene')];
         if (!_live) return;
         if (_designingScene != design) setState(() => _designingScene = design);
