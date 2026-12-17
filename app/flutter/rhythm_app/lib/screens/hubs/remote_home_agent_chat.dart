@@ -13,6 +13,7 @@ import '../../services/analytics_service.dart';
 import '../../services/home_agent_client.dart';
 import '../../widgets/assistant_chat_widgets.dart';
 import '../../widgets/assistant_plan_review.dart';
+import 'siri_request_log_screen.dart';
 
 typedef RemoteChatOwnerApi = RhythmAuthApi? Function({required bool local});
 
@@ -40,6 +41,7 @@ class _RemoteHomeAgentChatState extends State<RemoteHomeAgentChat>
     with WidgetsBindingObserver {
   final _input = TextEditingController();
   final _scroll = ScrollController();
+  bool _showSiriLog = false;
   final _waitingForReceipt = <String>{};
   RemoteHomeAgentState? _state;
   List<RhythmAssistantApproval> _approvals = [];
@@ -401,6 +403,11 @@ class _RemoteHomeAgentChatState extends State<RemoteHomeAgentChat>
 
   @override
   Widget build(BuildContext context) {
+    if (_showSiriLog) {
+      return SiriRequestLogScreen(
+          current: widget.current,
+          close: () => setState(() => _showSiriLog = false));
+    }
     final state = _state;
     return PostHogMaskWidget(
       child: RhythmAssistantPage(
@@ -409,8 +416,19 @@ class _RemoteHomeAgentChatState extends State<RemoteHomeAgentChat>
           PopupMenuButton<String>(
             tooltip: 'More options',
             icon: const Icon(Icons.more_horiz),
-            onSelected: (value) => value == 'clear' ? _clear() : _run(_refresh),
+            onSelected: (value) {
+              if (value == 'siri') {
+                setState(() => _showSiriLog = true);
+              } else if (value == 'clear') {
+                _clear();
+              } else {
+                _run(_refresh);
+              }
+            },
             itemBuilder: (_) => [
+              if (SiriRequestLogScreen.available)
+                const PopupMenuItem(
+                    value: 'siri', child: Text('Siri request log')),
               PopupMenuItem(
                   enabled: !_busy,
                   value: 'refresh',

@@ -36,8 +36,33 @@ class AgentReview {
 }
 
 class HomeAgentCatalog {
-  HomeAgentCatalog._(this.hub, this.targets, this.generatedSceneTarget,
-      this._savedScenes, this._savedSchedules, this.documentPlans, this._client)
+  static const scenePreview = 'preview_room_scene_draft';
+  static const voiceTools = {...LightingProposal.supported, scenePreview};
+  static const previewTools = {
+    scenePreview,
+    'set_room_color',
+    'try_room_offset'
+  };
+  static const maxPreviewSeconds = 86400;
+  static String previewDurationLabel(int seconds) {
+    String unit(int n, String label) => '$n $label${n == 1 ? '' : 's'}';
+    return [
+      if (seconds >= 3600) unit(seconds ~/ 3600, 'hour'),
+      if (seconds ~/ 60 % 60 != 0) unit(seconds ~/ 60 % 60, 'minute'),
+      if (seconds % 60 != 0) unit(seconds % 60, 'second'),
+    ].join(' ');
+  }
+
+  final bool _timedPreviews;
+  HomeAgentCatalog._(
+      this.hub,
+      this.targets,
+      this.generatedSceneTarget,
+      this._savedScenes,
+      this._savedSchedules,
+      this.documentPlans,
+      this._client,
+      this._timedPreviews)
       : shareConfiguration = _client.supportsFullConfiguration;
   final HomeAgentClient _client;
   final _documentIds = <String, String>{};
@@ -228,7 +253,8 @@ class HomeAgentCatalog {
   }
 
   static Future<HomeAgentCatalog> load(
-      LightingChatHub hub, HomeAgentClient client) async {
+      LightingChatHub hub, HomeAgentClient client,
+      {bool voice = false}) async {
     final targets = <String, AgentTarget>{};
     final savedScenes = <String, CustomerAction>{};
     final savedSchedules = <String, CustomerAction>{};
@@ -251,8 +277,15 @@ class HomeAgentCatalog {
       add('h', client.instance, 'This installation', homeOps);
     }
     for (final r in hub.rooms) {
-      add('r', r.id, r.name.trim().isEmpty ? 'Unnamed room' : r.name.trim(),
-          {...hub.tools, ...available('r')});
+      add('r', r.id, r.name.trim().isEmpty ? 'Unnamed room' : r.name.trim(), {
+        ...hub.tools,
+        ...available('r'),
+        if (voice &&
+            client.supportsWholeHomeAdjustments &&
+            hub.contract?.operation(scenePreview)?.tier ==
+                RhythmAssistantTier.temporaryLightOutput)
+          scenePreview,
+      });
     }
     for (final n
         in hub.nodes.where((n) => n.kind == RhythmNodeKind.motionSensor)) {
@@ -322,8 +355,22 @@ class HomeAgentCatalog {
         ? AgentTarget(client.reference('d', 'new-scene'), 'new-scene',
             'New whole-home scene', 'd', {'plan_generated_home_scene'})
         : null;
+    // Neither an old planner nor an old hub understands a custom timer.
+    final timed = voice &&
+        client.supportsWholeHomeAdjustments &&
+        client.supportsTimedPreviews &&
+        previewTools.every((op) {
+          final properties =
+              hub.contract?.operation(op)?.inputSchema['properties'];
+          final timer =
+              properties is Map ? properties['duration_seconds'] : null;
+          return timer is Map &&
+              timer['type'] == 'integer' &&
+              timer['minimum'] == 1 &&
+              timer['maximum'] == maxPreviewSeconds;
+        });
     return HomeAgentCatalog._(
-        hub, targets, draft, savedScenes, savedSchedules, plans, client);
+        hub, targets, draft, savedScenes, savedSchedules, plans, client, timed);
   }
 
   static String generatedSceneId(String planId) {
@@ -474,13 +521,58 @@ class HomeAgentCatalog {
     });
   }
 
+  /// Both chat and Siri offer only the capabilities in this turn's scope.
+  CustomerAction turn({
+    required String id,
+    required List<CustomerAction> messages,
+    required List<CustomerAction> context,
+    required String? selected,
+    bool? lookup,
+    bool surfaces = false,
+    bool voice = false,
+    bool wholeHome = false,
+    CustomerAction? motion,
+  }) =>
+      {
+        'turn': id,
+        'messages': messages,
+        'targets': context,
+        if (context.any((row) => row.containsKey('configuration')))
+          'share_configuration': true,
+        if (modelContract(context) case final contract?) 'contract': contract,
+        if (!voice && _client.supportsOutcomeControls) 'outcomes': true,
+        if (voice && _client.supportsWholeHomeAdjustments)
+          'voice_request': true,
+        // Tell the Worker when the hub is known to lack timers. Older phones
+        // omit this key and can only forward timing via a draft scene ID.
+        if (voice &&
+            _client.supportsWholeHomeAdjustments &&
+            _client.supportsTimedPreviews)
+          'timed_previews': _timedPreviews,
+        if (wholeHome && _client.supportsWholeHomeAdjustments)
+          'whole_home_adjustments': true,
+        if (lookup != null) 'room_lookup': lookup,
+        if (lookup == true && rooms.length == 1 && rooms.single.ref == selected)
+          'sole_room': true,
+        if (motion != null) 'motion': motion,
+        'selected': selected,
+        if (surfaces) 'surfaces': true,
+      };
+
+  String displayText(String answer) {
+    for (final target in targets.values) {
+      answer = answer.replaceAll(target.ref, targetLabel(target));
+    }
+    return answer;
+  }
+
   bool shareConfiguration;
 
   Future<List<CustomerAction>> context(String prompt, String? selected,
-      [Map<String, dynamic>? motion]) async {
+      {Map<String, dynamic>? motion, bool voiceWholeHome = false}) async {
     final mentioned =
         targets.values.where((t) => prompt.contains(t.ref)).toList();
-    final whole = LightingChatHub.refersToWholeHome(prompt);
+    final whole = voiceWholeHome || LightingChatHub.refersToWholeHome(prompt);
     const refPattern = r'[rscmhlbp]_[a-f0-9]{24}';
     final exclusions = RegExp(
         LightingChatHub.exclusionPrefix +
@@ -490,20 +582,32 @@ class HomeAgentCatalog {
             refPattern +
             r')*)',
         caseSensitive: false);
+    final groups = exclusions.allMatches(prompt).toList();
     final excluded = {
-      for (final group in exclusions.allMatches(prompt))
+      for (final group in groups)
         for (final match in RegExp(refPattern).allMatches(group[1]!)) match[0]
     };
     final hasExclusion =
         excluded.isNotEmpty || LightingChatHub.hasExclusion(prompt);
+    if (voiceWholeHome &&
+        hasExclusion &&
+        (groups.length != 1 ||
+            !RegExp(r'^(?:\s+(?:alone|unchanged|as is|out|please))?[.!?,\s]*$',
+                    caseSensitive: false)
+                .hasMatch(prompt.substring(groups.single.end)) ||
+            excluded.any((ref) => targets[ref]?.kind != 'r'))) {
+      // An unknown second exclusion must never turn into an included room.
+      return [];
+    }
     final candidates = {
       ...mentioned,
+      if (voiceWholeHome) ...rooms,
       ...targets.values.where((t) =>
           t.ref == selected ||
           t.ref == motion?['sensor'] ||
           t.ref == motion?['room']),
       ...targets.values
-    }.take(48);
+    }.take(voiceWholeHome && rooms.length > 48 ? rooms.length : 48);
     final result = <CustomerAction>[];
     var remainingBytes = 128 * 1024;
     Future<_LightingSettings>? currentSettings;
@@ -537,7 +641,9 @@ class HomeAgentCatalog {
       CustomerAction? room, profile;
       CustomerAction reading = {};
       CustomerAction configuration = {};
-      if (t.kind == 'r' &&
+      // Whole-home voice reads all included rooms together before inference.
+      if (!voiceWholeHome &&
+          t.kind == 'r' &&
           inScope &&
           result.where((r) => r.containsKey('reading')).length < 8) {
         final data = await hub.call('explain_room_output', {'room_id': t.id});
@@ -865,7 +971,8 @@ class HomeAgentCatalog {
   }
 
   Future<AgentReview> review(
-      CustomerAction step, String instance, String journey) async {
+      CustomerAction step, String instance, String journey,
+      {CustomerAction? initialOutput}) async {
     final target = step['target'] == generatedSceneTarget?.ref
         ? generatedSceneTarget
         : targets[step['target']];
@@ -881,10 +988,8 @@ class HomeAgentCatalog {
     late String description, operation;
     String? title, detail;
     CustomerAction? comparison;
-    if (LightingProposal.supported.contains(op)) {
-      final p = LightingProposal.parse(
-          {'operation': op, 'arguments': args}, target.tools);
-      final current =
+    if (voiceTools.contains(op)) {
+      final current = initialOutput ??
           await hub.call('explain_room_output', {'room_id': target.id});
       if (current['room_id'] != target.id) throw StateError('Room changed');
       final lights =
@@ -894,10 +999,37 @@ class HomeAgentCatalog {
         throw StateError('Room is managed externally');
       }
       operation = op;
-      dispatch = {'room_id': target.id, ...p.arguments};
-      description = '${target.name} · ${p.label}. ${p.detail}';
-      title = p.label;
-      detail = p.detail;
+      // Keep duration in the original arguments for the review digest. It
+      // belongs to the hub request, never inside a reusable scene definition.
+      final values = CustomerAction.from(args);
+      final seconds = values.remove('duration_seconds');
+      if (args.containsKey('duration_seconds') &&
+          (!_timedPreviews ||
+              !previewTools.contains(op) ||
+              seconds is! int ||
+              seconds < 1 ||
+              seconds > maxPreviewSeconds)) {
+        throw const FormatException('Unsupported preview duration');
+      }
+      if (op == scenePreview) {
+        // Build a temporary definition locally. Never accept scene IDs,
+        // target overrides, saved bindings or individual lamp IDs from a model.
+        final scene = _generatedScene(journey, values)..remove('extensions');
+        dispatch = {'room_id': target.id, 'scene': scene};
+        title = 'Preview ${scene['name']}';
+        detail =
+            'Temporary palette at ${args['brightness_percent']}% for ${previewDurationLabel(seconds as int? ?? 60)}.';
+      } else {
+        final p = LightingProposal.parse(
+            {'operation': op, 'arguments': values}, target.tools);
+        dispatch = {'room_id': target.id, ...p.arguments};
+        title = p.label;
+        detail = seconds == null
+            ? p.detail
+            : 'Temporary preview for ${previewDurationLabel(seconds as int)}. May turn the lights on.';
+      }
+      if (seconds != null) dispatch['duration_seconds'] = seconds;
+      description = '${target.name} · $title. $detail';
       proof = {
         'targets': [
           for (final light in lights)
