@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { infer, turnSchema, validateSteps, type Turn } from "../src/planner.ts";
+import { infer, replayLegacyInstructions, turnSchema, validateSteps, type Turn } from "../src/planner.ts";
 import { expandSurface, proposeSchema } from "../src/surface.ts";
 
 const room = "r_" + "1".repeat(24),
@@ -932,6 +932,52 @@ test("room lookup can also select the home without authorizing a write", async (
     /invalid_home_lookup/);
   await assert.rejects(plan(modelReply(choice), { ...query, room_lookup: false }),
     /invalid_home_lookup/);
+});
+
+test("voice lookup resolves location before the phone supplies any lighting controls", async () => {
+  const op = "plan_installation_modes";
+  const query = turnSchema.parse({
+    ...turn, selected: null, voice_request: true, whole_home_adjustments: true, room_lookup: true,
+    messages: [{ role: "user", text: "Set the lights to sunset for" }],
+    targets: [
+      { ref: "h_" + "6".repeat(24), included: true, tools: [op] },
+      { ref: room, included: false, tools: [] },
+    ],
+    contract: {
+      operations: [{
+        id: op, description: "Review installation modes", guidance_topics: [],
+        input_schema: { type: "object", properties: {}, additionalProperties: false },
+      }],
+      guidance_topics: [],
+    },
+  });
+  const choice = { text: "", steps: [], select_home: true };
+  assert.deepEqual(await plan(modelReply(choice, (body) => {
+    const instructions = String(body.input[0].content);
+    assert.match(instructions, /resolve location only/i);
+    assert.match(instructions, /missing duration/i);
+    assert.doesNotMatch(instructions, /Tool definitions|Selected hub plans|targets|return the action now/);
+    assert.equal(body.input[1].content, query.messages[0].text);
+    const { metadata, text } = body as any;
+    assert.equal(text.format.schema.properties.unsupported, undefined);
+    assert.equal(text.format.schema.properties.steps.maxItems, 0);
+    assert.ok(text.format.schema.properties.missing_setting);
+    for (const old of [instructions, "Old instructions. Tool definitions: {}"]) {
+      assert.equal(replayLegacyInstructions(old, metadata.rhythm_prompt), instructions);
+    }
+  }), query), choice);
+  const incomplete = { text: "", steps: [], missing_setting: true, select_home: false, room_query: null };
+  const retry = await plan(modelReply(incomplete), {
+    ...query, messages: [{ role: "user", text: "Set the lights to" }],
+  });
+  assert.equal(retry.steps.length, 0);
+  assert.equal(retry.select_home, undefined);
+  assert.equal(retry.room_query, undefined);
+  assert.match(retry.text, /setting first/i);
+  for (const conflict of [{ select_home: true }, { room_query: "kitchen" },
+    { steps: [step(room, "control_room_power", { power: "on" })] }]) {
+    await assert.rejects(plan(modelReply({ ...incomplete, ...conflict }), query));
+  }
 });
 
 test("a home with more rooms than the usual context stays intact", () => {

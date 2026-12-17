@@ -84,6 +84,7 @@ export const unsupportedFeatures = [
 
 export function replyFormat(options: {
   draft: boolean;
+  voice?: boolean;
   surfaces: boolean;
   outcomes: boolean;
   wholeHome?: boolean;
@@ -184,6 +185,7 @@ export function replyFormat(options: {
     );
   if (options.lookup) properties.room_query = nullable(string);
   if (options.homeLookup) properties.select_home = { type: "boolean" };
+  if (options.voice) properties.missing_setting = { type: "boolean" };
   if (options.surfaces)
     properties.surface = nullable(
       object({

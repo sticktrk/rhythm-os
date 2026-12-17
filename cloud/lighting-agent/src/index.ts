@@ -14,6 +14,7 @@ import {
   turnSchema,
 } from "./planner.ts";
 import { controlCatalog, expandSurface, proposeSchema } from "./surface.ts";
+import { temporaryOperation } from "./structured_reply.ts";
 
 export { ConversationIndex, LightingConversation, RemoteLightingChat };
 export interface Env extends ProviderConfiguration {
@@ -92,6 +93,8 @@ type RequestTrace = {
   plan_id?: string;
   step?: number;
   step_outcome?: string;
+  voice_decision?: "missing_setting" | "select_home" | "select_room" | "clarify_room" | "plan" | "answer";
+  voice_rooms_with_controls?: number;
   room_count?: number;
   acknowledged_rooms?: number;
   observed_rooms?: number;
@@ -354,6 +357,17 @@ async function route(req: Request, env: Env, trace: RequestTrace | undefined) {
       () => access(env, bearer, home, instance, "reserve"),
       { turn: turn.turn, account: auth.actor, conversation: name, route: trace.route },
     );
+    // A successful HTTP response can be a lookup or a no-op. Keep speech,
+    // room references and model text out of request logs.
+    if (turn.voice_request) {
+      trace.voice_decision = decision.missing_setting ? "missing_setting"
+        : decision.select_home ? "select_home"
+        : decision.room_query === "" ? "clarify_room"
+        : decision.room_query ? "select_room"
+        : decision.steps.length ? "plan" : "answer";
+      trace.voice_rooms_with_controls = turn.targets.filter((t) =>
+        t.included && t.ref.startsWith("r_") && t.tools.some(temporaryOperation)).length;
+    }
     await access(env, bearer, home, instance, "check");
     const reply = await agent.finish(
       session,

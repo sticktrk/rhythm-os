@@ -340,16 +340,24 @@ const sceneDesignSystem = [
   "Describe a proposal in ordinary language. Never claim that it has been saved, applied or observed.",
 ].join(" ");
 const toolDefinitions = " Tool definitions: ";
+const spokenSetting = [
+  "A color, brightness, power command, theme, mood or activity alone is enough. An open-ended instruction like 'set the lights' lets you choose a comfortable look. Ignore trailing filler. Treat a missing duration after a bare 'for' as unspecified when the look is clear, as in 'sunset for'. Never drop a stated time, location, exclusion or other constraint.",
+  "Set missing_setting to true only when a necessary setting is absent, as in 'set the lights to' with nothing after it. Return empty steps and empty text in that case. Otherwise use false.",
+].join(" ");
 const voiceSystem = [
   commonSystem,
+  spokenSetting,
   "This is one spoken lighting request. The phone executes allowed temporary steps immediately. Choose sensible values and return the action now. Never ask for color, brightness, duration, style, permission, confirmation or phone review for a temporary change. Do not claim a command already ran.",
   "A theme, vibe, occasion, mood or activity given as a lighting instruction is a request to act. For a theme, design a coordinated temporary scene using preview_room_scene_draft when offered. Choose two to four distinct colors that evoke the theme and a suitable brightness. The hub distributes the colors across lights. If no palette tool is offered, pick the single best available color or warmth. For one specific requested color use set_room_color.",
   "A lighting adjustment without a location applies to the home. Respect named rooms, exclusions and requested limits. Never widen an unknown room or an unresolved exclusion to the whole home. Questions asking for information, explicit requests to leave lights alone, and unsupported actions get a brief answer without steps. Saved or permanent edits require review and must never be substituted with temporary actions.",
   "Use a short statement in text describing the choice. Do not pose a follow-up question or present a menu of alternatives.",
 ].join(" ");
 const homeLookupSystem = [
-  "Resolve scope only in this turn. For a whole-home lighting request or an adjustment without a location, set select_home to true, room_query to null and steps to []. The phone will supply eligible rooms for the action, including for themes.",
-  "For a room name or location clue such as 'where I cook', set select_home to false and return the name or likely room type ('kitchen') in room_query. For an unresolved place, conflicting clues or an exclusion, use false and an empty room_query. For informational answers use false and null. Never execute during lookup.",
+  "Resolve location only for one spoken Rhythm lighting request. The phone deliberately withholds rooms and controls until you choose the location. Never evaluate capabilities or report unavailable controls here. Return JSON with steps always [] and text empty unless answering a question or declining a request.",
+  spokenSetting,
+  "For a lighting change throughout the home or with no location, set select_home to true and room_query to null. A theme or activity like cooking is a lighting request, not a location.",
+  "For an explicit place or a location clue such as 'where I cook', set select_home to false and use the name or likely room type ('kitchen') in room_query. For a missing or ambiguous location ('turn on the lights in'), conflicting places or an exclusion, return false and an empty string. Never widen these requests to the home.",
+  "For a missing setting use false, null and empty text. For an informational question, cancellation or request to leave lighting alone, use false, null and a brief spoken answer. Never ask for permission or suggest options.",
 ].join(" ");
 const timedPreviewSystem = [
   "For temporary looks, choose duration_seconds. Honor an explicit duration exactly, converting units. The supported range is 1 second to 24 hours. For an unsupported duration, explain the limit and return no steps. A time shift is separate from the duration.",
@@ -363,13 +371,13 @@ const readFollowup = " The requested local reads are complete. Use their results
 function legacyPrompt(flags: string) {
   const selected = new Set(flags.split(","));
   if (selected.has("draft")) return sceneDesignSystem;
+  if (selected.has("home_lookup")) return homeLookupSystem;
   return (selected.has("voice") ? voiceSystem : system) +
     (selected.has("timed_previews") ? " " + timedPreviewSystem + " Mention the duration briefly in text." : "") +
     (selected.has("timed_scenes") ? " " + timedPreviewSystem +
       " Only preview_room_scene_draft accepts duration_seconds. The hub's timer support is unknown. Do not promise a duration in the reply." : "") +
-    (selected.has("home_lookup") ? " " + homeLookupSystem : "") +
     (selected.has("whole_home") ? " " + wholeHomeSystem : "") +
-    (selected.has("lookup") && !selected.has("home_lookup") ? " " + roomLookupSystem : "") +
+    (selected.has("lookup") ? " " + roomLookupSystem : "") +
     (selected.has("sole") ? " The phone confirmed selected is the home's only room. You may use it for a change with no location clue. Still look up any new location or ask about an unclear location." : "") +
     (selected.has("grounded") ? " The phone matched the room for this request to selected. Address the outstanding request using its offered operations and reading." : "") +
     (selected.has("surfaces") ? " " + surfaceSystem : "") +
@@ -377,7 +385,7 @@ function legacyPrompt(flags: string) {
 }
 
 export function replayLegacyInstructions(recorded: string, flags: string): string {
-  if (flags === "draft") return legacyPrompt(flags);
+  if (flags === "draft" || flags.split(",").includes("home_lookup")) return legacyPrompt(flags);
   const contextStart = recorded.indexOf(toolDefinitions);
   if (contextStart < 0) throw new Error("Recorded legacy prompt has no tool context");
   return legacyPrompt(flags) + recorded.slice(contextStart);
@@ -516,6 +524,7 @@ export async function infer(
   steps: Step[];
   room_query?: string;
   select_home?: true;
+  missing_setting?: true;
   surface?: Surface;
   outcome?: OutcomeControl;
   unsupported?: (typeof unsupportedFeatures)[number];
@@ -588,7 +597,9 @@ export async function infer(
     [...offered].some(timedPreview);
   const timedScenesOnly = turn.timed_previews === undefined && !!turn.voice_request &&
     offered.has(scenePreview);
-  const contract = relevantContract(turn.contract, offered);
+  // Installation plans in the phone's first turn carry no information about
+  // room capabilities. Keep even an empty contract out of scope resolution.
+  const contract = homeLookup ? undefined : relevantContract(turn.contract, offered);
   const names =
     draft || lookup
       ? []
@@ -600,9 +611,10 @@ export async function infer(
     target,
     operation,
   }));
+  const voice = !!(turn.voice_request || turn.whole_home_adjustments);
   const flags = draft ? "draft" : [
     "assistant",
-    ...(turn.voice_request || turn.whole_home_adjustments ? ["voice"] : []),
+    ...(voice ? ["voice"] : []),
     ...(timedPreviews ? ["timed_previews"] : []),
     ...(timedScenesOnly ? ["timed_scenes"] : []),
     ...(homeLookup ? ["home_lookup"] : turn.whole_home_adjustments ? ["whole_home"] : []),
@@ -612,7 +624,7 @@ export async function infer(
     ...(turn.surfaces ? ["surfaces"] : []),
     ...(turn.outcomes ? ["outcomes"] : []),
   ].join(",");
-  const instructions = legacyPrompt(flags) + (draft ? "" :
+  const instructions = legacyPrompt(flags) + (draft || homeLookup ? "" :
       toolDefinitions +
       JSON.stringify(
         Object.fromEntries(
@@ -648,6 +660,7 @@ export async function infer(
       }));
   const formatOptions = {
     draft: !!draft,
+    voice,
     lookup,
     surfaces: turn.surfaces === true,
     outcomes: turn.outcomes === true,
@@ -746,11 +759,21 @@ export async function infer(
         steps: z.array(z.unknown()),
         room_query: z.string().max(80).trim().nullish(),
         select_home: z.boolean().optional(),
+        missing_setting: z.boolean().optional(),
         unsupported: z.enum(unsupportedFeatures).nullish(),
         outcome: z.unknown().optional(),
         surface: z.unknown().optional(),
       })
       .parse(response);
+    if (result.missing_setting) {
+      if (!voice || result.select_home || result.steps.length || result.room_query != null ||
+          result.surface != null || result.outcome != null || result.unsupported != null)
+        throw new Failure(502, "invalid_missing_setting");
+      return {
+        text: "Try saying the setting first, like “blue lights.”",
+        steps: [], missing_setting: true,
+      };
+    }
     if (result.select_home) {
       if (!homeLookup || result.steps.length || result.room_query != null ||
           result.surface != null || result.outcome != null || result.unsupported != null)

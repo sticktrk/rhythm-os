@@ -91,6 +91,8 @@ test("resident turns, image evidence, two-phone claims, lost replies and erasure
                     /^data:image\/jpeg;base64,/,
                   );
                   decision = { text: "Lighting advice", steps: [] };
+                } else if (message.content === "Set the lights to") {
+                  decision = { text: "", steps: [], select_home: false, room_query: null, missing_setting: true };
                 } else if (message.content === "Dim the whole house") {
                   decision = {
                     text: "Dim the home",
@@ -462,6 +464,20 @@ test("resident turns, image evidence, two-phone claims, lost replies and erasure
     assert.equal(((await repeated.json()) as any).revision, ((await received.json()) as any).revision);
     const recorded = ((await (await post("status")).json()) as any).plan.steps;
     assert.deepEqual(recorded.map((s: any) => s.status), receipt.batch.map((r) => r.outcome));
+    // Status can still include an older plan. A clipped command never revives it.
+    const incomplete = await post("turn", {
+      turn: crypto.randomUUID(), voice_request: true, whole_home_adjustments: true,
+      room_lookup: true, selected: null,
+      messages: [{ role: "user", text: "Set the lights to" }],
+      targets: targets.map(t => ({ ...t, included: false, tools: [] })),
+    });
+    assert.equal(incomplete.status, 200);
+    const retry = await incomplete.json() as any;
+    assert.equal(retry.proposed, false);
+    assert.equal(retry.select_home, undefined);
+    assert.equal(retry.room_query, undefined);
+    assert.match(retry.text, /setting first/i);
+    assert.deepEqual(((await (await post("status")).json()) as any).plan.steps, recorded);
     // Both generations must be able to claim the exact plan they reviewed.
     for (const phone of [{}, { timed_previews: true }]) {
       const response = await post("turn", {

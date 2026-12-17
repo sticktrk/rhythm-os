@@ -101,7 +101,16 @@ When `/v2/open` advertises `whole_home_adjustments`, the phone can resolve
 a home request directly or let the model choose `select_home` during
 room lookup. An immediate voice adjustment without a location defaults
 to the whole home. An unknown room or an unresolved exclusion does not.
-A lookup cannot change a light. The phone resolves
+A lookup cannot change a light. During home lookup the model sees the
+spoken request alone. It chooses a location before the phone supplies the
+available controls. A recognizable look with a missing duration uses the
+usual estimate. A request that ends before the setting, such as “set the
+lights to”, gets a short retry hint and no plan. The Worker logs the
+voice decision category and the count of rooms offering temporary
+controls without recording the words, room references or model reply
+in the request event.
+
+The phone resolves
 exclusions, collects readings and offers operations for eligible rooms.
 The planner can use `all_eligible_rooms` to apply one temporary adjustment
 to that set. The Worker expands it to individual targets. Named room plans
