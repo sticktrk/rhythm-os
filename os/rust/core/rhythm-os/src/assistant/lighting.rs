@@ -1562,6 +1562,24 @@ fn apply(state: &SharedState, id: &str, args: &Value) -> Result<Value> {
     )
 }
 
+// Older phones forward only the palette and "chat-<plan UUID>". The Worker
+// uses a custom UUIDv8 for timed drafts. Its first six hex digits are dSSSSS
+// (S = duration in seconds). This is a bounded hint, never authorization.
+fn cloud_draft_seconds(scene_id: &str) -> Option<u64> {
+    let raw = scene_id.strip_prefix("chat-")?;
+    if raw.len() != 36 || !raw.starts_with('d') {
+        return None;
+    }
+    let uuid = uuid::Uuid::try_parse(raw).ok()?;
+    if uuid.get_version_num() != 8 || uuid.get_variant() != uuid::Variant::RFC4122 {
+        return None;
+    }
+    let seconds = u64::from_str_radix(raw.get(1..6)?, 16).ok()?;
+    (1..=commands::MAX_ASSISTANT_PREVIEW_SECONDS as u64)
+        .contains(&seconds)
+        .then_some(seconds)
+}
+
 fn preview_light_output(
     state: &SharedState,
     id: &str,
@@ -1594,6 +1612,13 @@ fn preview_light_output(
                 1,
                 i64::from(commands::MAX_ASSISTANT_PREVIEW_SECONDS),
             )? as u64
+                * 1000
+        }
+        None if id == "preview_room_scene_draft" => {
+            args["scene"]["id"]
+                .as_str()
+                .and_then(cloud_draft_seconds)
+                .unwrap_or(60)
                 * 1000
         }
         None => 60_000,

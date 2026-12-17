@@ -1973,6 +1973,43 @@ async fn voice_preview_duration_is_bounded_optional_and_owned_by_the_hub() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn voice_preview_reads_timed_cloud_scene_ids_from_older_phones() {
+    let (h, _) = TestHarness::with_spy_controller();
+    let (rooms, devices) = rooms_with_lights(&[("den", "Den")]);
+    let h = h.with_discovery(rooms, devices);
+    h.sync();
+    let den = h.resolve("den");
+    for (scene, explicit, expected) in [
+        ("chat-d00e10ab-1234-8abc-9012-123456789abc", None, 3600),
+        ("chat-d00001ab-1234-8abc-9012-123456789abc", None, 1),
+        ("chat-d15180ab-1234-8abc-9012-123456789abc", None, 86400),
+        ("chat-d00e10ab-1234-8abc-9012-123456789abc", Some(17), 17),
+        // Random v4 plan IDs, unrelated v8 IDs and invalid markers retain the default.
+        ("chat-d00e10ab-1234-4abc-9012-123456789abc", None, 60),
+        ("chat-c00e10ab-1234-8abc-9012-123456789abc", None, 60),
+        ("chat-d00000ab-1234-8abc-9012-123456789abc", None, 60),
+        ("chat-d15181ab-1234-8abc-9012-123456789abc", None, 60),
+        ("chat-d00e10ab-1234-8abc-0012-123456789abc", None, 60),
+        ("d00e10ab-1234-8abc-9012-123456789abc", None, 60),
+    ] {
+        let mut args = json!({"room_id":den, "scene":{"id":scene, "name":"Scene",
+            "light":{"default_output":{"brightness":55,"color":{"kind":"kelvin","kelvin":3000}}}}});
+        if let Some(seconds) = explicit {
+            args["duration_seconds"] = json!(seconds);
+        }
+        let (code, receipt) = operation(&h, "preview_room_scene_draft", args).await;
+        assert_eq!(code, 200, "{receipt}");
+        let app = h.state.lock().unwrap();
+        let preview = &app.light_scene_previews[receipt["trial_id"].as_str().unwrap()];
+        assert_eq!(
+            preview.expires_at_epoch_ms - preview.started_at_epoch_ms,
+            expected * 1000,
+            "{scene}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn voice_preview_deadline_restores_only_the_due_room_between_ticks() {
     use rhythm_os::server_event::ServerEvent;
     use std::time::Duration;
