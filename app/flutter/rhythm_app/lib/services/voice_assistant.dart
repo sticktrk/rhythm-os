@@ -19,6 +19,11 @@ class VoiceReply {
   // a spoken label or an ordinal to identify a room after rediscovery.
   final Map<String, String> rooms;
 
+  // The hub accepted every dispatched command. Keep skipped rooms in the
+  // outcome without reading a count or a device verification report aloud.
+  static VoiceReply done({required bool skippedRooms}) => VoiceReply(
+      skippedRooms ? VoiceOutcome.partial : VoiceOutcome.acknowledged, 'Done.');
+
   static const review = VoiceReply(VoiceOutcome.review,
       'Open AI Assistant in Rhythm to review this change before it’s applied.');
   static const unavailable = VoiceReply(VoiceOutcome.unavailable,
@@ -41,8 +46,11 @@ class VoiceAssistant {
   bool _submitted = false;
   bool _accepted = false;
   bool _dispatched = false;
+  // A timeout while posting the final receipt cannot undo hub acceptance.
+  VoiceReply? _hubReply;
 
   VoiceReply get interrupted {
+    if (_hubReply != null) return _hubReply!;
     if (_accepted) return VoiceReply.processing;
     if (_dispatched || _submitted) return VoiceReply.uncertain;
     return VoiceReply.unavailable;
@@ -65,7 +73,7 @@ class VoiceAssistant {
       }
       return await _local(hub, text, id, roomRef);
     } on DioException catch (error) {
-      if (_dispatched) return VoiceReply.uncertain;
+      if (_dispatched) return interrupted;
       final response = error.response;
       final data = response?.data;
       if (data is Map && data['reason'] == 'review_pending') {
@@ -391,7 +399,6 @@ class VoiceAssistant {
       return _applyHome(catalog, steps, reviews, planId, expired,
           outputs?.length ?? steps.length);
     }
-    final outcomes = <String>[];
     for (final (i, preview) in reviews.indexed) {
       _check();
       if (expired()) return interrupted;
@@ -414,10 +421,15 @@ class VoiceAssistant {
         return interrupted;
       }
       final outcome = await _dispatch(hub, fresh);
-      outcomes.add(outcome);
+      final accepted = _hubAccepted(outcome);
+      if (accepted && i == reviews.length - 1) {
+        // Earlier steps would have stopped this loop on any failed command.
+        _hubReply = VoiceReply.done(
+            skippedRooms: outputs != null && outputs.length > reviews.length);
+      }
       await client.call('receipt',
           {'plan': planId, 'index': i, 'claim': nonce, 'outcome': outcome});
-      if (outcome != 'acknowledged' && outcome != 'observed') {
+      if (!accepted) {
         if (i > 0 || outcome == 'partial') {
           return const VoiceReply(VoiceOutcome.partial,
               'Only part of the request was verified. Check AI Assistant.');
@@ -428,20 +440,11 @@ class VoiceAssistant {
             : VoiceReply.uncertain;
       }
     }
-    if (outputs != null) {
-      return _homeReply(outcomes, outputs.length);
-    }
-    final rooms = reviews.map((r) => catalog.targetLabel(r.target)).join(', ');
-    final first = reviews.first;
-    if (reviews.length == 1 && first.operation == 'adjust_room_brightness') {
-      final delta = first.arguments['delta_percent'] as int;
-      final direction = delta > 0 ? 'increase' : 'decrease';
-      return VoiceReply(VoiceOutcome.acknowledged,
-          'The hub accepted a ${delta.abs()} point brightness $direction for $rooms.');
-    }
-    return VoiceReply(VoiceOutcome.acknowledged,
-        'The hub accepted the lighting change for $rooms.');
+    return _hubReply!;
   }
+
+  static bool _hubAccepted(String outcome) =>
+      outcome == 'acknowledged' || outcome == 'observed';
 
   Future<String> _dispatch(LightingChatHub hub, AgentReview fresh) async {
     _dispatched = true;
@@ -511,6 +514,8 @@ class VoiceAssistant {
       final (i, preview) = entry;
       if (!expired()) outcomes[i] = await _dispatch(catalog.hub, preview);
     });
+    final reply = _homeReply(outcomes, requested);
+    _hubReply = reply;
     await client.call('receipt', {
       'plan': planId,
       'batch': [
@@ -518,12 +523,11 @@ class VoiceAssistant {
           {'claim': claims[i], 'outcome': outcome}
       ]
     });
-    return _homeReply(outcomes, requested);
+    return reply;
   }
 
   VoiceReply _homeReply(List<String> outcomes, int requested) {
-    final accepted =
-        outcomes.where((o) => o == 'acknowledged' || o == 'observed').length;
+    final accepted = outcomes.where(_hubAccepted).length;
     if (accepted == 0) {
       if (outcomes.contains('partial')) {
         return const VoiceReply(VoiceOutcome.partial,
@@ -533,15 +537,10 @@ class VoiceAssistant {
       return const VoiceReply(
           VoiceOutcome.rejected, 'The hub rejected the whole-home change.');
     }
-    final skipped = requested - outcomes.length;
-    final missing = outcomes.length - accepted;
-    return VoiceReply(
-        accepted == requested
-            ? VoiceOutcome.acknowledged
-            : VoiceOutcome.partial,
-        'The hub accepted the change for $accepted of $requested rooms.'
-        '${skipped > 0 ? ' Rhythm skipped $skipped that couldn’t take this adjustment.' : ''}'
-        '${missing > 0 ? ' I couldn’t confirm $missing.' : ''}'
-        '${outcomes.contains("acknowledged") ? ' I couldn’t verify every light.' : ''}');
+    if (accepted == outcomes.length) {
+      return VoiceReply.done(skippedRooms: accepted < requested);
+    }
+    return VoiceReply(VoiceOutcome.partial,
+        'The hub accepted the change for $accepted of $requested rooms.');
   }
 }

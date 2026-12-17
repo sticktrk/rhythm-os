@@ -27,6 +27,7 @@ class _Agent extends HomeAgentClient {
   bool claim = true;
   bool propose = true;
   bool expired = false;
+  bool loseReceipt = false;
   void Function()? onClaim;
   final steps = <CustomerAction>[];
 
@@ -43,6 +44,7 @@ class _Agent extends HomeAgentClient {
   Future<CustomerAction> call(String method,
       [CustomerAction body = const {}, Uint8List? photo]) async {
     events.add(method);
+    if (method == 'receipt' && loseReceipt) throw StateError('Receipt lost');
     if (body['batch'] case final List batch) {
       expect(batch, hasLength(steps.length));
       if (method == 'receipt') {
@@ -178,6 +180,7 @@ void main() {
           Set<String> inactive = const {},
           Set<String> rejected = const {},
           Set<String> unresolved = const {},
+          Set<String> observed = const {},
           List<RhythmTopologyNode> rooms = const [kitchen, office]}) =>
       LightingChatHub(rooms, LightingProposal.supported, (op, args) async {
         if (op == 'explain_room_output') {
@@ -210,6 +213,13 @@ void main() {
         return {
           'room_id': args['room_id'],
           'server_acknowledged': true,
+          if (observed.contains(args['room_id']))
+            'light_readback': [
+              {
+                'verification': 'fresh_device_readback',
+                'observed': {'power': true}
+              }
+            ],
           if (unresolved.contains(args['room_id']))
             'unresolved_node_ids': ['lamp'],
         };
@@ -248,7 +258,7 @@ void main() {
       agent.add('a', entry.key, entry.value);
       final result = await ask('Adjust the Kitchen');
       expect(result.outcome, VoiceOutcome.acknowledged);
-      expect(result.text, contains('Kitchen'));
+      expect(result.text, 'Done.');
       expect(agent.events, ['turn', 'prepare', 'claim', 'hub', 'receipt']);
       expect(agent.turns.single['messages'].toString(),
           isNot(contains('Kitchen')));
@@ -282,7 +292,47 @@ void main() {
     }
     final reply = await ask('Turn on all lights');
     expect(reply.outcome, VoiceOutcome.acknowledged);
+    expect(reply.text, 'Done.');
     expect(agent.receipts, ['acknowledged', 'acknowledged']);
+  });
+
+  test('Siri gives one short reply and preserves each type of hub evidence',
+      () async {
+    agent.supportsWholeHomeAdjustments = true;
+    for (final id in ['a', 'b']) {
+      agent.add(id, 'control_room_power', {'power': 'on'});
+    }
+    final reply = await ask('Turn on all lights', source: hub(observed: {'a'}));
+    expect(reply.text, 'Done.');
+    expect(agent.receipts, ['observed', 'acknowledged']);
+  });
+
+  for (final whole in [false, true]) {
+    test(
+        'a lost cloud receipt after hub acceptance keeps the reply for '
+        '${whole ? 'the home' : 'one room'}', () async {
+      agent.supportsWholeHomeAdjustments = true;
+      agent.loseReceipt = true;
+      agent.add('a', 'control_room_power', {'power': 'on'});
+      if (whole) agent.add('b', 'control_room_power', {'power': 'on'});
+      final reply = await ask(whole ? 'Turn on all lights' : 'Turn on Kitchen');
+      expect(reply.text, 'Done.');
+      expect(reply.outcome, VoiceOutcome.acknowledged);
+      expect(writes, hasLength(whole ? 2 : 1));
+      expect(agent.events.last, 'receipt');
+    });
+  }
+
+  test('losing an intermediate receipt cannot acknowledge an unfinished plan',
+      () async {
+    agent.loseReceipt = true;
+    for (final id in ['a', 'b']) {
+      agent.add(id, 'control_room_power', {'power': 'on'});
+    }
+    final reply = await ask('Turn on all lights');
+    expect(reply.outcome, VoiceOutcome.uncertain);
+    expect(reply.text, isNot('Done.'));
+    expect(writes, hasLength(1));
   });
 
   test('the planner can choose the entire home in a scope lookup', () async {
@@ -406,8 +456,7 @@ void main() {
       }
       final result = await ask(phrase, source: hub(rooms: house));
       expect(result.outcome, VoiceOutcome.acknowledged);
-      expect(result.text, contains('16 of 16'));
-      expect(result.text, isNot(contains('Room 0')));
+      expect(result.text, 'Done.');
       expect(agent.turns.single['whole_home_adjustments'], true);
       expect(agent.turns.single.containsKey('outcomes'), false);
       expect(agent.events.where((e) => e != 'hub'),
@@ -429,7 +478,7 @@ void main() {
     final reply = await ask('Brighten the whole home except Room 0',
         source: hub(rooms: house, outside: {'room-1'}, inactive: {'room-2'}));
     expect(reply.outcome, VoiceOutcome.partial);
-    expect(reply.text, contains('13 of 15'));
+    expect(reply.text, 'Done.');
     expect(writes.map((w) => w['room_id']), house.skip(3).map((r) => r.id));
     final targets = agent.turns.single['targets'] as List;
     for (final room in house.take(3)) {
@@ -460,6 +509,7 @@ void main() {
         source: hub(rooms: house, rejected: {'room-0'}));
     expect(reply.outcome, VoiceOutcome.partial);
     expect(reply.text, contains('14 of 16'));
+    expect(reply.text, isNot(contains('verify')));
     expect(agent.receipts,
         ['rejected', 'uncertain', ...List.filled(14, 'acknowledged')]);
     expect(writes.map((w) => w['room_id']), house.map((r) => r.id));
@@ -496,6 +546,7 @@ void main() {
     }
     final reply = await ask('Make every room feel like autumn');
     expect(reply.outcome, VoiceOutcome.acknowledged);
+    expect(reply.text, 'Done.');
     expect(agent.turns.single['voice_request'], true);
     expect(writes, hasLength(2));
     for (final (i, write) in writes.indexed) {

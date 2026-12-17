@@ -77,10 +77,12 @@ When Siri asks what you’d like, say **“Brighten the living room a little.”
 You can also add the **Ask Rhythm** action to a personal shortcut and fill
 in a favorite request. Apple Home and Home Assistant are optional.
 
-Temporary brightness, warmth and power adjustments run without another
-confirmation. Siri may ask which room you mean or require you to unlock
-your phone. For a lasting change such as “Keep the living room brighter
-every evening,” open **AI Assistant** in Rhythm to review and approve it.
+Temporary lighting adjustments run without another confirmation. Siri says
+“Done” when the hub accepts the commands for all eligible rooms. Individual
+lights may still be reporting their state. Siri may ask which room you mean
+or require you to unlock your phone. For a lasting change such as “Keep the
+living room brighter every evening,” open **AI Assistant** in Rhythm to
+review and approve it.
 
 Requests use the same cloud assistant as chat. Hosted chat saves the
 conversation and may finish after Siri stops listening. Check AI Assistant
