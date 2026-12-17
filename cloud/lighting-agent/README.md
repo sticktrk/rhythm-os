@@ -123,8 +123,20 @@ opts into timed voice previews. The model honors an explicit length from
 1 second through 24 hours. Otherwise it estimates the activity length
 and uses 30 minutes when context is sparse. A time shift describes the
 look independently of its duration. Each room in a whole-home request
-receives the same duration. Older clients and hubs retain one-minute
-previews. The local planner shows the duration and never starts a timer.
+receives the same duration. The local planner shows the duration and
+never starts a timer.
+
+The phone sends `timed_previews: false` for a known older hub, which keeps
+the one-minute preview. An earlier voice client omits the flag and forwards
+a generated draft as `chat-<plan UUID>`. For these clients only, the Worker
+removes the timer from the strict palette arguments and creates a UUIDv8
+starting with `d` and five hexadecimal digits of seconds. For example,
+`d00e10` represents one hour. The remaining 98 random bits keep plans
+distinct. The phone still prepares and claims the entire ID. The hub only
+reads this hint on a temporary draft and gives an explicit duration priority.
+Ordinary UUIDv4 plans, older hubs and older phones' single-colour and time
+shift commands keep their original one-minute default. No lookup service or
+additional network request is needed.
 
 The hub rechecks preview ownership before sending periodic output, including
 work queued before a preview started. One hub timer wakes for the next due

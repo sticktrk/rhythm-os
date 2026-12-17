@@ -128,7 +128,9 @@ export const turnSchema = z
     outcomes: z.boolean().optional(),
     whole_home_adjustments: z.literal(true).optional(),
     voice_request: z.literal(true).optional(),
-    timed_previews: z.literal(true).optional(),
+    // Missing on phones which forward generated scene IDs but cannot send timers.
+    // An explicit false means the phone knows its hub lacks timer support.
+    timed_previews: z.boolean().optional(),
     sole_room: z.boolean().optional(),
     motion: z
       .strictObject({
@@ -152,7 +154,7 @@ export const turnSchema = z
       })
       .optional(),
   })
-  .refine((turn) => !turn.timed_previews || turn.voice_request === true, "voice_required")
+  .refine((turn) => turn.timed_previews === undefined || turn.voice_request === true, "voice_required")
   .refine(
     (turn) => validHouseholdContext(turn.targets, turn.share_configuration),
     "invalid_household_context",
@@ -192,7 +194,8 @@ export function validateSteps(raw: unknown, turn: Turn): Step[] {
       throw new Failure(502, "invalid_proposal");
     used.add(step.target);
     let duration: number | undefined;
-    if (turn.voice_request && turn.timed_previews && timedPreview(step.operation)) {
+    if (turn.voice_request && (turn.timed_previews === undefined
+      ? step.operation === scenePreview : turn.timed_previews && timedPreview(step.operation))) {
       const { duration_seconds = 1800, ...values } = args;
       if (typeof duration_seconds !== "number" || !Number.isInteger(duration_seconds) ||
           duration_seconds < previewDuration.minimum || duration_seconds > previewDuration.maximum)
@@ -350,7 +353,7 @@ const homeLookupSystem = [
 ].join(" ");
 const timedPreviewSystem = [
   "For temporary looks, choose duration_seconds. Honor an explicit duration exactly, converting units. The supported range is 1 second to 24 hours. For an unsupported duration, explain the limit and return no steps. A time shift is separate from the duration.",
-  "Otherwise infer the likely length from the activity and context. A quick novelty or joke might last 1–5 minutes, cooking dinner 45–60 minutes, and a movie about two hours. Use 30 minutes when there is no useful clue. Use the same duration across rooms for a single scene. Mention the duration briefly in text.",
+  "Otherwise infer the likely length from the activity and context. A quick novelty or joke might last 1–5 minutes, cooking dinner 45–60 minutes, and a movie about two hours. Use 30 minutes when there is no useful clue. Use the same duration across rooms for a single scene.",
   "For cooking or other tasks choose a bright practical scene with suitable white tones. Use preview_room_scene_draft for an activity, even without a named color. Do not turn a timed request into an untimed adjustment.",
 ].join(" ");
 const wholeHomeSystem =
@@ -361,7 +364,9 @@ function legacyPrompt(flags: string) {
   const selected = new Set(flags.split(","));
   if (selected.has("draft")) return sceneDesignSystem;
   return (selected.has("voice") ? voiceSystem : system) +
-    (selected.has("timed_previews") ? " " + timedPreviewSystem : "") +
+    (selected.has("timed_previews") ? " " + timedPreviewSystem + " Mention the duration briefly in text." : "") +
+    (selected.has("timed_scenes") ? " " + timedPreviewSystem +
+      " Only preview_room_scene_draft accepts duration_seconds. The hub's timer support is unknown. Do not promise a duration in the reply." : "") +
     (selected.has("home_lookup") ? " " + homeLookupSystem : "") +
     (selected.has("whole_home") ? " " + wholeHomeSystem : "") +
     (selected.has("lookup") && !selected.has("home_lookup") ? " " + roomLookupSystem : "") +
@@ -581,6 +586,8 @@ export async function infer(
   // A sole-room lookup can already offer controls for the selected room.
   const timedPreviews = !!turn.timed_previews && !!turn.voice_request &&
     [...offered].some(timedPreview);
+  const timedScenesOnly = turn.timed_previews === undefined && !!turn.voice_request &&
+    offered.has(scenePreview);
   const contract = relevantContract(turn.contract, offered);
   const names =
     draft || lookup
@@ -597,6 +604,7 @@ export async function infer(
     "assistant",
     ...(turn.voice_request || turn.whole_home_adjustments ? ["voice"] : []),
     ...(timedPreviews ? ["timed_previews"] : []),
+    ...(timedScenesOnly ? ["timed_scenes"] : []),
     ...(homeLookup ? ["home_lookup"] : turn.whole_home_adjustments ? ["whole_home"] : []),
     ...(lookup ? ["lookup"] : []),
     ...(soleRoom ? ["sole"] : []),
@@ -614,7 +622,7 @@ export async function infer(
               set_room_color: "Temporary sRGB color at current brightness. Supply red, green, blue (0–255) and duration_seconds.",
               try_room_offset: "Show a time-shifted look for duration_seconds. Use negative offset_minutes for earlier, positive for later.",
             } : {}),
-            [scenePreview]: (timedPreviews ? "Unsaved scene for duration_seconds." : "One-minute unsaved scene.") +
+            [scenePreview]: (timedPreviews || timedScenesOnly ? "Unsaved scene for duration_seconds." : "One-minute unsaved scene.") +
               " Supply 2–4 different #RRGGBB colors and brightness_percent (1–100). Use null for unused color slots. Colors cycle across lamps and start at a different swatch in each room.",
           }).filter(([id]) =>
             offered.has(id),
@@ -645,6 +653,7 @@ export async function infer(
     outcomes: turn.outcomes === true,
     wholeHome: !lookup && turn.whole_home_adjustments,
     timedPreviews,
+    timedScenesOnly,
     homeLookup,
     targets: modelTurn.targets,
     contract,

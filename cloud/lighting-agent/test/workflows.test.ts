@@ -967,7 +967,7 @@ test("voice themes create a temporary palette across eligible rooms without a sa
     assert.doesNotMatch(instructions, /A proposal is reviewed on the phone/);
     const shape = (body as any).text.format.schema.properties.steps.items.properties;
     assert.deepEqual(shape.target.enum, ["all_eligible_rooms"]);
-    assert.deepEqual(shape.arguments.required, Object.keys(args));
+    assert.deepEqual(shape.arguments.required, [...Object.keys(args), "duration_seconds"]);
   }), theme);
   assert.equal(result.steps.length, 16);
   assert.deepEqual(result.steps.map(s => s.target), targets.filter(t => t.included).map(t => t.ref));
@@ -977,6 +977,7 @@ test("voice themes create a temporary palette across eligible rooms without a sa
     assert.deepEqual(s.arguments, {
       color_1: colors[i % 3], color_2: colors[(i + 1) % 3], color_3: colors[(i + 2) % 3],
       brightness_percent: 55,
+      duration_seconds: 1800,
     });
   }
   for (const invalid of [
@@ -1015,7 +1016,7 @@ test("timed looks preserve the chosen duration across rooms and rotating palette
   }
 });
 
-test("only negotiated voice previews accept a bounded timer", () => {
+test("only compatible voice previews accept a bounded timer", () => {
   const tools = ["set_room_color", "try_room_offset", "preview_room_scene_draft", "control_room_power"];
   const query = turnSchema.parse({
     ...turn, voice_request: true, timed_previews: true, targets: [{ ref: room, included: true, tools }],
@@ -1034,9 +1035,16 @@ test("only negotiated voice previews accept a bounded timer", () => {
     for (const invalid of [0, -1, 90000, 0.3, "60", null]) {
       assert.throws(() => validateSteps(timed(invalid), query), /invalid_preview_duration/);
     }
-    const legacy = { ...query, timed_previews: undefined };
-    assert.throws(() => validateSteps(timed(90), legacy));
-    assert.ok(!("duration_seconds" in validateSteps([proposal], legacy)[0].arguments));
+    const oldHub = { ...query, timed_previews: false };
+    assert.throws(() => validateSteps(timed(90), oldHub));
+    assert.ok(!("duration_seconds" in validateSteps([proposal], oldHub)[0].arguments));
+    const olderPhone = { ...query, timed_previews: undefined };
+    if (proposal.operation === "preview_room_scene_draft") {
+      assert.equal(validateSteps(timed(90), olderPhone)[0].arguments.duration_seconds, 90);
+      assert.throws(() => validateSteps(timed(86401), olderPhone));
+    } else {
+      assert.throws(() => validateSteps(timed(90), olderPhone));
+    }
   }
   assert.throws(() => validateSteps([step(room, "control_room_power", { power: "on", duration_seconds: 60 })], query));
   assert.equal(turnSchema.safeParse({ ...query, voice_request: undefined }).success, false);
@@ -1057,4 +1065,26 @@ test("a sole room can choose a scene duration during lookup", async () => {
     assert.ok((body as any).text.format.schema.properties.steps.items.properties.arguments.required.includes("duration_seconds"));
   }), request);
   assert.equal(result.steps[0].arguments.duration_seconds, 45);
+});
+
+test("a known older hub keeps one-minute scenes and earlier phones time only drafts", async () => {
+  const op = "preview_room_scene_draft";
+  for (const timed_previews of [false, undefined]) {
+    const request = turnSchema.parse({
+      ...turn, voice_request: true, timed_previews,
+      targets: [{ ref: room, included: true, tools: [op, "set_room_color", "try_room_offset"] }],
+    });
+    const requested = timed_previews === false ? palette : { ...palette, duration_seconds: 3600 };
+    const result = await plan(modelReply({
+      text: "Cooking lights.", steps: [step(room, op, requested)],
+    }, (body) => {
+      const variants = (body as any).text.format.schema.properties.steps.items.anyOf;
+      for (const variant of variants) {
+        const { operation, arguments: args } = variant.properties;
+        assert.equal(args.required.includes("duration_seconds"),
+          timed_previews === undefined && operation.enum.includes(op));
+      }
+    }), request);
+    assert.equal(result.steps[0].arguments.duration_seconds, timed_previews === false ? undefined : 3600);
+  }
 });

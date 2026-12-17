@@ -1,7 +1,7 @@
 import { Agent, getAgentByName } from "agents";
 import { DurableObject } from "cloudflare:workers";
 import { z } from "zod";
-import { temporaryOperation } from "./structured_reply.ts";
+import { previewDuration, scenePreview, temporaryOperation } from "./structured_reply.ts";
 import { id, type Step } from "./planner.ts";
 import type { Env } from "./index.ts";
 
@@ -55,6 +55,26 @@ type Data = {
 type Result = { code: number; data: Data };
 const result = (code: number, data: Data = {}): Result => ({ code, data });
 const opaque = z.string().regex(/^[a-zA-Z0-9_-]{1,120}$/);
+
+// Earlier phones accept a strict palette and build the draft's ID as
+// "chat-<plan UUID>". A UUIDv8 carries d + five hex digits of seconds while
+// retaining 98 random bits. This is only a timer hint. Session, digest and
+// one-time claim checks still use the entire ID and apply to every room.
+function phonePlan(steps: Step[], olderVoiceClient: boolean) {
+  const id = crypto.randomUUID();
+  if (!olderVoiceClient || !steps.some(s => s.operation === scenePreview))
+    return { id, steps };
+  const seconds = steps[0].arguments.duration_seconds;
+  if (typeof seconds !== "number" || !Number.isInteger(seconds) ||
+      seconds < previewDuration.minimum || seconds > previewDuration.maximum ||
+      steps.some(s => s.operation !== scenePreview || s.arguments.duration_seconds !== seconds))
+    throw new Error("Inconsistent voice scene duration");
+  return {
+    id: "d" + seconds.toString(16).padStart(5, "0") + id.slice(6, 14) + "8" + id.slice(15),
+    steps: steps.map(({ arguments: { duration_seconds, ...palette }, ...step }) =>
+      ({ ...step, arguments: palette })),
+  };
+}
 
 export class LightingConversation extends Agent<Env, Snapshot | null> {
   initialState = null;
@@ -256,7 +276,7 @@ export class LightingConversation extends Agent<Env, Snapshot | null> {
     }
     return result(404);
   }
-  finish(session: string, turn: string, steps: Step[], photo: boolean): Result {
+  finish(session: string, turn: string, steps: Step[], photo: boolean, olderVoiceClient = false): Result {
     const current = this.state;
     if (!current || session !== current.session || current.active !== turn)
       return result(409);
@@ -288,10 +308,11 @@ export class LightingConversation extends Agent<Env, Snapshot | null> {
         retained.splice(disposable, 1);
       }
       s.history = retained;
+      const plan = phonePlan(steps, olderVoiceClient);
       s.plan = {
-        id: crypto.randomUUID(),
+        id: plan.id,
         expires: Date.now() + reviewLife,
-        steps: steps.map((step) => ({ ...step, status: "review" })),
+        steps: plan.steps.map((step) => ({ ...step, status: "review" })),
       };
     }
     return this.commit(s);

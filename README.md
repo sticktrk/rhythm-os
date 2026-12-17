@@ -92,6 +92,10 @@ uses 30 minutes. Your requested duration takes priority. The hub keeps the
 temporary look through lighting updates and resumes the current schedule
 when it ends. A new lighting request can replace the look sooner.
 
+If your app already supports temporary Siri scenes, an updated hub and cloud
+assistant can time those scenes. Timing a single colour or a time shift
+also requires an app that supports timed previews.
+
 Requests use the same cloud assistant as chat. Hosted chat saves the
 conversation and may finish after Siri stops listening. Check AI Assistant
 before repeating a request if you missed the result. With phone-executed

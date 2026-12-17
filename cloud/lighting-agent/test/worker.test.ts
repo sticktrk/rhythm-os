@@ -96,6 +96,14 @@ test("resident turns, image evidence, two-phone claims, lost replies and erasure
                     text: "Dim the home",
                     steps: [{ ...roomSteps[0], target: "all_eligible_rooms" }],
                   };
+                } else if (message.content === "Give the house an hour of dinner lighting") {
+                  decision = {
+                    text: "Dinner lighting.",
+                    steps: [{
+                      target: "all_eligible_rooms", operation: "preview_room_scene_draft",
+                      arguments: { ...draftStep.arguments, duration_seconds: 3600 },
+                    }],
+                  };
                 } else if (message.content === roomRequest) {
                   decision = {
                     text: "",
@@ -454,6 +462,30 @@ test("resident turns, image evidence, two-phone claims, lost replies and erasure
     assert.equal(((await repeated.json()) as any).revision, ((await received.json()) as any).revision);
     const recorded = ((await (await post("status")).json()) as any).plan.steps;
     assert.deepEqual(recorded.map((s: any) => s.status), receipt.batch.map((r) => r.outcome));
+    // Both generations must be able to claim the exact plan they reviewed.
+    for (const phone of [{}, { timed_previews: true }]) {
+      const response = await post("turn", {
+        ...phone, turn: crypto.randomUUID(), voice_request: true, whole_home_adjustments: true,
+        messages: [{ role: "user", text: "Give the house an hour of dinner lighting" }],
+        targets: targets.map(t => ({ ...t, tools: ["preview_room_scene_draft"] })),
+      });
+      assert.equal(response.status, 200, await response.clone().text());
+      const plan = ((await response.json()) as any).plan;
+      const modern = "timed_previews" in phone;
+      assert.match(plan.id, modern ? /^.{14}4/ : /^d00e10..-....-8...-[89ab]/);
+      assert.equal(plan.steps.length, targets.length);
+      for (const step of plan.steps) {
+        assert.equal(step.arguments.duration_seconds, modern ? 3600 : undefined);
+        assert.equal(Object.keys(step.arguments).length, modern ? 4 : 3);
+      }
+      const sceneKey = { plan: plan.id, batch };
+      assert.equal((await post("prepare", sceneKey)).status, 200);
+      if (!modern) {
+        const changed = { plan: "d00011" + plan.id.slice(6), batch };
+        assert.equal((await post("claim", changed)).status, 409);
+      }
+      assert.equal((await post("claim", sceneKey)).status, 200);
+    }
     assert.equal((await post("forget")).status, 200);
     await new Promise((resolve) => setTimeout(resolve, 120));
     assert.equal((await post("status")).status, 410);

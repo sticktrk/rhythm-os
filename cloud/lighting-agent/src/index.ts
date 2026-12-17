@@ -360,6 +360,7 @@ async function route(req: Request, env: Env, trace: RequestTrace | undefined) {
       turn.turn,
       decision.steps,
       Boolean(photo),
+      turn.voice_request === true && turn.timed_previews === undefined,
     );
     trace.plan_id = reply.data.plan?.id;
     if (reply.code === 200 && decision.unsupported)

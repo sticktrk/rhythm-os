@@ -637,8 +637,18 @@ void main() {
     expect(writes, isEmpty);
     agent.steps.last['arguments'].remove('duration_seconds');
     await ask('Make Kitchen purple');
-    expect(agent.turns.every((t) => !t.containsKey('timed_previews')), isTrue);
+    expect(agent.turns.first.containsKey('timed_previews'), isFalse);
+    expect(
+        agent.turns.skip(1).every((t) => t['timed_previews'] == false), isTrue);
     expect(writes.single.containsKey('duration_seconds'), isFalse);
+  });
+
+  test('scene durations use the units residents requested', () {
+    expect(HomeAgentCatalog.previewDurationLabel(1), '1 second');
+    expect(HomeAgentCatalog.previewDurationLabel(1020), '17 minutes');
+    expect(HomeAgentCatalog.previewDurationLabel(3600), '1 hour');
+    expect(HomeAgentCatalog.previewDurationLabel(5415),
+        '1 hour 30 minutes 15 seconds');
   });
 
   test('an invalid draft cannot supply its own scene or target', () async {

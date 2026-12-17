@@ -88,6 +88,7 @@ export function replyFormat(options: {
   outcomes: boolean;
   wholeHome?: boolean;
   timedPreviews?: boolean;
+  timedScenesOnly?: boolean;
   lookup: boolean;
   homeLookup?: boolean;
   targets: { ref: string; tools: string[] }[];
@@ -138,7 +139,8 @@ export function replyFormat(options: {
     } else if (id === scenePreview || descriptor) {
       args = object({
         ...(descriptor?.fields ?? paletteFields),
-        ...(options.timedPreviews && timedPreview(id) ? { duration_seconds: previewDuration } : {}),
+        ...((options.timedPreviews && timedPreview(id)) || (options.timedScenesOnly && id === scenePreview)
+          ? { duration_seconds: previewDuration } : {}),
       });
     } else if (id === "plan_home_scene_edit") args = object({});
     else if (id === "plan_light_schedule_edit")

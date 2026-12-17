@@ -44,6 +44,15 @@ class HomeAgentCatalog {
     'try_room_offset'
   };
   static const maxPreviewSeconds = 86400;
+  static String previewDurationLabel(int seconds) {
+    String unit(int n, String label) => '$n $label${n == 1 ? '' : 's'}';
+    return [
+      if (seconds >= 3600) unit(seconds ~/ 3600, 'hour'),
+      if (seconds ~/ 60 % 60 != 0) unit(seconds ~/ 60 % 60, 'minute'),
+      if (seconds % 60 != 0) unit(seconds % 60, 'second'),
+    ].join(' ');
+  }
+
   final bool _timedPreviews;
   HomeAgentCatalog._(
       this.hub,
@@ -534,7 +543,12 @@ class HomeAgentCatalog {
         if (!voice && _client.supportsOutcomeControls) 'outcomes': true,
         if (voice && _client.supportsWholeHomeAdjustments)
           'voice_request': true,
-        if (voice && _timedPreviews) 'timed_previews': true,
+        // Tell the Worker when the hub is known to lack timers. Older phones
+        // omit this key and can only forward timing via a draft scene ID.
+        if (voice &&
+            _client.supportsWholeHomeAdjustments &&
+            _client.supportsTimedPreviews)
+          'timed_previews': _timedPreviews,
         if (wholeHome && _client.supportsWholeHomeAdjustments)
           'whole_home_adjustments': true,
         if (lookup != null) 'room_lookup': lookup,
@@ -1004,7 +1018,7 @@ class HomeAgentCatalog {
         dispatch = {'room_id': target.id, 'scene': scene};
         title = 'Preview ${scene['name']}';
         detail =
-            'Temporary palette at ${args['brightness_percent']}% for ${seconds ?? 60} seconds.';
+            'Temporary palette at ${args['brightness_percent']}% for ${previewDurationLabel(seconds as int? ?? 60)}.';
       } else {
         final p = LightingProposal.parse(
             {'operation': op, 'arguments': values}, target.tools);
@@ -1012,7 +1026,7 @@ class HomeAgentCatalog {
         title = p.label;
         detail = seconds == null
             ? p.detail
-            : 'Temporary preview for $seconds seconds. May turn the lights on.';
+            : 'Temporary preview for ${previewDurationLabel(seconds as int)}. May turn the lights on.';
       }
       if (seconds != null) dispatch['duration_seconds'] = seconds;
       description = '${target.name} · $title. $detail';
