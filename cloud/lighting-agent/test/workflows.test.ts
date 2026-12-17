@@ -913,8 +913,15 @@ test("room lookup can also select the home without authorizing a write", async (
     targets: [{ ref: room, included: false, tools: [] }],
   });
   const choice = { text: "", steps: [], select_home: true };
+  const singleRoom = { ...query, whole_home_adjustments: undefined, targets: [] };
+  const clarify = { text: "Which room should I start with?", steps: [], room_query: "" };
+  assert.deepEqual(await plan(modelReply(clarify, (body) => {
+    assert.match(String(body.input[0].content), /other rooms are hidden during lookup/i);
+    assert.equal((body as any).text.format.schema.properties.select_home, undefined);
+  }), singleRoom), clarify);
   assert.deepEqual(await plan(modelReply(choice, (body) => {
     assert.match(String(body.input[0].content), /select_home/);
+    assert.doesNotMatch(String(body.input[0].content), /other rooms are hidden during lookup/i);
     const { properties } = (body as any).text.format.schema;
     assert.ok(properties.select_home && properties.room_query);
     assert.equal(properties.steps.maxItems, 0);
