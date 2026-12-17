@@ -110,18 +110,33 @@ payload size checks still apply. A phone connected to an older Worker
 declines incomplete whole-home proposals before dispatch.
 
 For a voice theme, a hub offering `preview_room_scene_draft` can audition
-an unsaved scene for one minute. The model chooses two to four distinct
+an unsaved scene. The model chooses two to four distinct
 RGB colors and a brightness. The Worker rotates the starting color by
 eligible room. The phone builds the scene definition locally. The hub
 cycles the palette across independently controlled lights, while grouped
 outputs can show one color. A specific single color uses `set_room_color`.
 These trials do not save a scene or replace a room's Mood binding.
 
+When the Worker advertises `timed_previews` and the hub supports
+`duration_seconds` for scene drafts, colors and time shifts, the phone
+opts into timed voice previews. The model honors an explicit length from
+1 second through 24 hours. Otherwise it estimates the activity length
+and uses 30 minutes when context is sparse. A time shift describes the
+look independently of its duration. Each room in a whole-home request
+receives the same duration. Older clients and hubs retain one-minute
+previews. The local planner shows the duration and never starts a timer.
+
+The hub rechecks preview ownership before sending periodic output, including
+work queued before a preview started. One hub timer wakes for the next due
+trial. The scheduler also checks expiry. Both check the trial ID before
+restoring current output so an older timer cannot undo a newer command.
+
 The phone checks the expanded room set, arguments and ownership, then
 prepares and claims the temporary steps as a batch. Each room keeps its own
 digest, single-use claim and receipt. Cloud validation is atomic. Physical
-commands can still fail independently. The phone reports room counts and
-does not repeat commands whose results are unknown. Worker logs summarize
+commands can still fail independently. Siri says “Done” when all dispatched
+commands are accepted, and reports incomplete delivery. The phone never
+repeats commands whose results are unknown. Worker logs summarize
 room acknowledgements and fresh readings separately. Saved settings still
 require review in the app.
 

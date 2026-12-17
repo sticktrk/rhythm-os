@@ -415,6 +415,7 @@ test("resident turns, image evidence, two-phone claims, lost replies and erasure
     assert.ok(!progress.includes(roomRequest));
     assert.equal(modelCalls, 4); // One inference each for the room plan, photo, scene draft, and room lookup.
     assert.equal(opened.whole_home_adjustments, true);
+    assert.equal(opened.timed_previews, true);
     const targets = Array.from({ length: 16 }, (_, i) => ({
       ref: "r_" + i.toString(16).padStart(24, "0"),
       included: true,

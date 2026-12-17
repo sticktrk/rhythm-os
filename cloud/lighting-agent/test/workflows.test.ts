@@ -987,3 +987,74 @@ test("voice themes create a temporary palette across eligible rooms without a sa
   }
   assert.throws(() => validateSteps([request], {...theme, voice_request: undefined}));
 });
+
+test("timed looks preserve the chosen duration across rooms and rotating palettes", async () => {
+  const op = "preview_room_scene_draft";
+  const query = turnSchema.parse({
+    ...turn, voice_request: true, whole_home_adjustments: true, timed_previews: true,
+    targets: [room, "r_" + "2".repeat(24)].map((ref) => ({ ref, included: true, tools: [op] })),
+  });
+  for (const [request, seconds] of [
+    ["Give me a quick disco scene", 120],
+    ["Light the house for cooking dinner", 3600],
+    ["Make it Christmas for 17 minutes", 1020],
+  ] as const) {
+    const proposal = step("all_eligible_rooms", op, { ...palette, duration_seconds: seconds });
+    const provider = modelReply({ text: "Temporary lighting.", steps: [proposal] }, (body) => {
+      const instructions = String(body.input[0].content);
+      assert.match(instructions, /Honor an explicit duration/);
+      assert.match(instructions, /novelty.*cooking.*30 minutes/);
+      assert.doesNotMatch(instructions, /One-minute unsaved/);
+      const args = (body as any).text.format.schema.properties.steps.items.properties.arguments;
+      assert.ok(args.required.includes("duration_seconds"));
+      assert.deepEqual(args.properties.duration_seconds, { type: "integer", minimum: 1, maximum: 86400 });
+    });
+    const result = await plan(provider, { ...query, messages: [{ role: "user", text: request }] });
+    assert.deepEqual(result.steps.map(s => s.arguments.duration_seconds), [seconds, seconds]);
+    assert.notEqual(result.steps[0].arguments.color_1, result.steps[1].arguments.color_1);
+  }
+});
+
+test("only negotiated voice previews accept a bounded timer", () => {
+  const tools = ["set_room_color", "try_room_offset", "preview_room_scene_draft", "control_room_power"];
+  const query = turnSchema.parse({
+    ...turn, voice_request: true, timed_previews: true, targets: [{ ref: room, included: true, tools }],
+  });
+  for (const proposal of [
+    step(room, "set_room_color", { red: 10, green: 50, blue: 250 }),
+    step(room, "try_room_offset", { offset_minutes: -60 }),
+    step(room, "preview_room_scene_draft", palette),
+  ]) {
+    const timed = (duration_seconds: unknown) =>
+      [{ ...proposal, arguments: { ...proposal.arguments, duration_seconds } }];
+    assert.equal(validateSteps([proposal], query)[0].arguments.duration_seconds, 1800);
+    for (const seconds of [1, 45, 86400]) {
+      assert.equal(validateSteps(timed(seconds), query)[0].arguments.duration_seconds, seconds);
+    }
+    for (const invalid of [0, -1, 90000, 0.3, "60", null]) {
+      assert.throws(() => validateSteps(timed(invalid), query), /invalid_preview_duration/);
+    }
+    const legacy = { ...query, timed_previews: undefined };
+    assert.throws(() => validateSteps(timed(90), legacy));
+    assert.ok(!("duration_seconds" in validateSteps([proposal], legacy)[0].arguments));
+  }
+  assert.throws(() => validateSteps([step(room, "control_room_power", { power: "on", duration_seconds: 60 })], query));
+  assert.equal(turnSchema.safeParse({ ...query, voice_request: undefined }).success, false);
+});
+
+test("a sole room can choose a scene duration during lookup", async () => {
+  const op = "preview_room_scene_draft";
+  const request = turnSchema.parse({
+    ...turn, selected: room, sole_room: true, room_lookup: true,
+    voice_request: true, timed_previews: true,
+    targets: [{ ref: room, included: true, tools: [op] }],
+  });
+  const result = await plan(modelReply({
+    text: "A quick effect.", room_query: null,
+    steps: [step(room, op, { ...palette, duration_seconds: 45 })],
+  }, (body) => {
+    assert.match(String(body.input[0].content), /duration_seconds/);
+    assert.ok((body as any).text.format.schema.properties.steps.items.properties.arguments.required.includes("duration_seconds"));
+  }), request);
+  assert.equal(result.steps[0].arguments.duration_seconds, 45);
+});

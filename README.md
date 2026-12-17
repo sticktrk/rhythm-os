@@ -84,6 +84,14 @@ or require you to unlock your phone. For a lasting change such as “Keep the
 living room brighter every evening,” open **AI Assistant** in Rhythm to
 review and approve it.
 
+Try “Light the kitchen for cooking dinner” or “Make the house festive for
+20 minutes.” With a compatible hub and assistant, Rhythm chooses a duration
+from the activity when you leave it out. A quick effect can last a few
+minutes, while dinner prep can last an hour. With no other clue, Rhythm
+uses 30 minutes. Your requested duration takes priority. The hub keeps the
+temporary look through lighting updates and resumes the current schedule
+when it ends. A new lighting request can replace the look sooner.
+
 Requests use the same cloud assistant as chat. Hosted chat saves the
 conversation and may finish after Siri stops listening. Check AI Assistant
 before repeating a request if you missed the result. With phone-executed

@@ -271,6 +271,7 @@ async function route(req: Request, env: Env, trace: RequestTrace | undefined) {
             full_configuration: true,
             outcome_controls: true,
             whole_home_adjustments: true,
+            timed_previews: true,
             scene_drafts: true,
             room_lookup: true,
             surfaces: true,

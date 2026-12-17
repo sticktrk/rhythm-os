@@ -23,6 +23,16 @@ final _contract = RhythmAssistantContract.fromJson({
         'effect': 'temporary_light_output',
         'confirmation': 'session_probe_permission',
         'invocation_path': '/api/assistant/operations/$op',
+        if (HomeAgentCatalog.previewTools.contains(op))
+          'input_schema': {
+            'properties': {
+              'duration_seconds': {
+                'type': 'integer',
+                'minimum': 1,
+                'maximum': HomeAgentCatalog.maxPreviewSeconds
+              }
+            }
+          },
         'requires_owner_approval': false,
       }
   ],
@@ -63,6 +73,7 @@ class _Planner extends HomeAgentClient {
     session = const Uuid().v4();
     supportsRoomLookup = true;
     supportsWholeHomeAdjustments = true;
+    supportsTimedPreviews = true;
   }
 
   final turns = <CustomerAction>[];

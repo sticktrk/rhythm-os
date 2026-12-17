@@ -374,12 +374,19 @@ class VoiceAssistant {
           .where((ref) => scope
               .any((t) => t['ref'] == ref && (t['tools'] as List).contains(op)))
           .toSet();
-      if (steps.any((s) =>
-              s['operation'] != op ||
-              (batch &&
-                  op != HomeAgentCatalog.scenePreview &&
-                  !mapEquals(s['arguments'] as Map,
-                      steps.first['arguments'] as Map))) ||
+      bool matchesRequest(CustomerAction step) {
+        if (step['operation'] != op) return false;
+        if (!batch) return true;
+        final args = step['arguments'] as Map;
+        final first = steps.first['arguments'] as Map;
+        // A single scene can start with a different color in each room.
+        if (op == HomeAgentCatalog.scenePreview) {
+          return args['duration_seconds'] == first['duration_seconds'];
+        }
+        return mapEquals(args, first);
+      }
+
+      if (!steps.every(matchesRequest) ||
           requiredRooms.length != used.length ||
           !used.containsAll(requiredRooms)) {
         // An older planner may propose just the first eight rooms. Discard only

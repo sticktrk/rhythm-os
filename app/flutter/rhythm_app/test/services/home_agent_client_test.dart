@@ -41,11 +41,15 @@ void main() {
 
   test('whole-home batch support is negotiated on each open', () async {
     response['whole_home_adjustments'] = true;
+    response['timed_previews'] = true;
     expect(await client.openSession(), isTrue);
     expect(client.supportsWholeHomeAdjustments, isTrue);
+    expect(client.supportsTimedPreviews, isTrue);
     response.remove('whole_home_adjustments');
+    response.remove('timed_previews');
     expect(await client.openSession(), isTrue);
     expect(client.supportsWholeHomeAdjustments, isFalse);
+    expect(client.supportsTimedPreviews, isFalse);
   });
 
   test('text and photos use the OpenAI protocol; progress survives a rollback',

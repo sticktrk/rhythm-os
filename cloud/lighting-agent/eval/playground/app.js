@@ -39,6 +39,14 @@ function element(tag, text, className = "") {
   return node;
 }
 
+function durationLabel(seconds) {
+  return [
+    [Math.floor(seconds / 3600), "hour"],
+    [Math.floor(seconds / 60) % 60, "minute"],
+    [seconds % 60, "second"],
+  ].filter(([n]) => n).map(([n, unit]) => n + " " + unit + (n === 1 ? "" : "s")).join(" ");
+}
+
 function action({ operation, arguments: args }) {
   switch (operation) {
     case "control_room_power":
@@ -180,11 +188,14 @@ function show(result, row) {
       const levels = [...new Set(steps.map((s) => s.arguments.brightness_percent + "%"))];
       output.append(swatches(colors, true));
       stat("Brightness", levels.join(", "));
-      stat("Duration", "1 minute");
     } else if (groups.size === 1) {
       const values = Object.entries(steps[0].arguments).map(([key, value]) => key + "=" + value);
       output.append(element("code", steps[0].operation + "(" + values.join(", ") + ")"));
     }
+    const durations = new Set(steps
+      .filter((s) => ["preview_room_scene_draft", "set_room_color", "try_room_offset"].includes(s.operation))
+      .map((s) => durationLabel(s.arguments.duration_seconds ?? 60)));
+    if (durations.size) stat("Duration", [...durations].join(", "));
     stat("Rooms targeted", steps.length + " of " + scope.length);
     if (eligible.length < scope.length)
       stat("Ineligible for this change", scope.length - eligible.length);

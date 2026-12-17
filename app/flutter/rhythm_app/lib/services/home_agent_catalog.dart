@@ -38,8 +38,22 @@ class AgentReview {
 class HomeAgentCatalog {
   static const scenePreview = 'preview_room_scene_draft';
   static const voiceTools = {...LightingProposal.supported, scenePreview};
-  HomeAgentCatalog._(this.hub, this.targets, this.generatedSceneTarget,
-      this._savedScenes, this._savedSchedules, this.documentPlans, this._client)
+  static const previewTools = {
+    scenePreview,
+    'set_room_color',
+    'try_room_offset'
+  };
+  static const maxPreviewSeconds = 86400;
+  final bool _timedPreviews;
+  HomeAgentCatalog._(
+      this.hub,
+      this.targets,
+      this.generatedSceneTarget,
+      this._savedScenes,
+      this._savedSchedules,
+      this.documentPlans,
+      this._client,
+      this._timedPreviews)
       : shareConfiguration = _client.supportsFullConfiguration;
   final HomeAgentClient _client;
   final _documentIds = <String, String>{};
@@ -332,8 +346,22 @@ class HomeAgentCatalog {
         ? AgentTarget(client.reference('d', 'new-scene'), 'new-scene',
             'New whole-home scene', 'd', {'plan_generated_home_scene'})
         : null;
+    // Neither an old planner nor an old hub understands a custom timer.
+    final timed = voice &&
+        client.supportsWholeHomeAdjustments &&
+        client.supportsTimedPreviews &&
+        previewTools.every((op) {
+          final properties =
+              hub.contract?.operation(op)?.inputSchema['properties'];
+          final timer =
+              properties is Map ? properties['duration_seconds'] : null;
+          return timer is Map &&
+              timer['type'] == 'integer' &&
+              timer['minimum'] == 1 &&
+              timer['maximum'] == maxPreviewSeconds;
+        });
     return HomeAgentCatalog._(
-        hub, targets, draft, savedScenes, savedSchedules, plans, client);
+        hub, targets, draft, savedScenes, savedSchedules, plans, client, timed);
   }
 
   static String generatedSceneId(String planId) {
@@ -506,6 +534,7 @@ class HomeAgentCatalog {
         if (!voice && _client.supportsOutcomeControls) 'outcomes': true,
         if (voice && _client.supportsWholeHomeAdjustments)
           'voice_request': true,
+        if (voice && _timedPreviews) 'timed_previews': true,
         if (wholeHome && _client.supportsWholeHomeAdjustments)
           'whole_home_adjustments': true,
         if (lookup != null) 'room_lookup': lookup,
@@ -956,21 +985,36 @@ class HomeAgentCatalog {
         throw StateError('Room is managed externally');
       }
       operation = op;
+      // Keep duration in the original arguments for the review digest. It
+      // belongs to the hub request, never inside a reusable scene definition.
+      final values = CustomerAction.from(args);
+      final seconds = values.remove('duration_seconds');
+      if (args.containsKey('duration_seconds') &&
+          (!_timedPreviews ||
+              !previewTools.contains(op) ||
+              seconds is! int ||
+              seconds < 1 ||
+              seconds > maxPreviewSeconds)) {
+        throw const FormatException('Unsupported preview duration');
+      }
       if (op == scenePreview) {
         // Build a temporary definition locally. Never accept scene IDs,
         // target overrides, saved bindings or individual lamp IDs from a model.
-        final scene = _generatedScene(journey, args)..remove('extensions');
+        final scene = _generatedScene(journey, values)..remove('extensions');
         dispatch = {'room_id': target.id, 'scene': scene};
         title = 'Preview ${scene['name']}';
         detail =
-            'Temporary palette at ${args['brightness_percent']}% for one minute.';
+            'Temporary palette at ${args['brightness_percent']}% for ${seconds ?? 60} seconds.';
       } else {
         final p = LightingProposal.parse(
-            {'operation': op, 'arguments': args}, target.tools);
+            {'operation': op, 'arguments': values}, target.tools);
         dispatch = {'room_id': target.id, ...p.arguments};
         title = p.label;
-        detail = p.detail;
+        detail = seconds == null
+            ? p.detail
+            : 'Temporary preview for $seconds seconds. May turn the lights on.';
       }
+      if (seconds != null) dispatch['duration_seconds'] = seconds;
       description = '${target.name} · $title. $detail';
       proof = {
         'targets': [

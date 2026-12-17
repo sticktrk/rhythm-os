@@ -135,6 +135,7 @@ class HomeAgentClient {
   bool supportsFullConfiguration = false;
   bool supportsOutcomeControls = false;
   bool supportsWholeHomeAdjustments = false;
+  bool supportsTimedPreviews = false;
   bool supportsRemoteChat = false;
 
   Future<bool> openSession() async {
@@ -146,6 +147,7 @@ class HomeAgentClient {
     supportsFullConfiguration = false;
     supportsOutcomeControls = false;
     supportsWholeHomeAdjustments = false;
+    supportsTimedPreviews = false;
     supportsRemoteChat = false;
     try {
       final state = await call('open');
@@ -157,6 +159,7 @@ class HomeAgentClient {
       supportsDocumentPlans = state['document_plans'] == true;
       supportsOutcomeControls = state['outcome_controls'] == true;
       supportsWholeHomeAdjustments = state['whole_home_adjustments'] == true;
+      supportsTimedPreviews = state['timed_previews'] == true;
       supportsFullConfiguration = state['full_configuration'] == true;
       supportsRemoteChat = state['remote_mcp_chat'] == true;
       return true;

@@ -25,8 +25,10 @@ import {
 import {
   decodeFields,
   replyFormat,
+  previewDuration,
   scenePreview,
   temporaryOperation,
+  timedPreview,
   unsupportedFeatures,
 } from "./structured_reply.ts";
 
@@ -126,6 +128,7 @@ export const turnSchema = z
     outcomes: z.boolean().optional(),
     whole_home_adjustments: z.literal(true).optional(),
     voice_request: z.literal(true).optional(),
+    timed_previews: z.literal(true).optional(),
     sole_room: z.boolean().optional(),
     motion: z
       .strictObject({
@@ -149,6 +152,7 @@ export const turnSchema = z
       })
       .optional(),
   })
+  .refine((turn) => !turn.timed_previews || turn.voice_request === true, "voice_required")
   .refine(
     (turn) => validHouseholdContext(turn.targets, turn.share_configuration),
     "invalid_household_context",
@@ -180,19 +184,26 @@ export function validateSteps(raw: unknown, turn: Turn): Step[] {
   if (turn.whole_home_adjustments && !group?.success &&
       steps.some((s) => temporaryOperation(s.operation)))
     throw new Failure(502, "incomplete_home_adjustment");
-  if (JSON.stringify(steps).length > 16_384)
-    throw new Failure(502, "proposal_too_large");
   const used = new Set<string>();
   for (const step of steps) {
     const target = turn.targets.find((t) => t.ref === step.target);
-    const args = step.arguments;
+    let args = step.arguments;
     if (!target?.tools.includes(step.operation) || used.has(step.target))
       throw new Failure(502, "invalid_proposal");
     used.add(step.target);
+    let duration: number | undefined;
+    if (turn.voice_request && turn.timed_previews && timedPreview(step.operation)) {
+      const { duration_seconds = 1800, ...values } = args;
+      if (typeof duration_seconds !== "number" || !Number.isInteger(duration_seconds) ||
+          duration_seconds < previewDuration.minimum || duration_seconds > previewDuration.maximum)
+        throw new Failure(502, "invalid_preview_duration");
+      duration = duration_seconds;
+      args = values;
+    }
     if (step.operation === scenePreview) {
       if (!turn.voice_request || target.included !== true || !step.target.startsWith("r_"))
         throw new Failure(502, "invalid_room");
-      step.arguments = previewPalette(args);
+      step.arguments = previewPalette(args, group?.success ? used.size - 1 : 0);
     } else if (turn.contract?.operations.some((op) => op.id === step.operation)) {
       if (
         target.included !== true ||
@@ -256,7 +267,10 @@ export function validateSteps(raw: unknown, turn: Turn): Step[] {
         throw new Failure(502, "walk_required");
       if (!valid) throw new Failure(502, "invalid_procedure");
     }
+    if (duration !== undefined) step.arguments = { ...step.arguments, duration_seconds: duration };
   }
+  if (JSON.stringify(steps).length > 16_384)
+    throw new Failure(502, "proposal_too_large");
   if (
     steps.length > 1 &&
     steps.some((s) => Object.hasOwn(procedures, s.operation))
@@ -290,10 +304,7 @@ function expandRooms(step: Step, turn: Turn): Step[] {
     t.included && t.ref.startsWith("r_") && t.tools.includes(step.operation));
   if (!rooms.length)
     throw new Failure(502, "invalid_home_adjustment");
-  return rooms.map(({ ref }, index) => ({
-    ...step, target: ref,
-    arguments: step.operation === scenePreview ? previewPalette(step.arguments, index) : step.arguments,
-  }));
+  return rooms.map(({ ref }) => ({ ...step, target: ref }));
 }
 
 const commonSystem = [
@@ -337,6 +348,11 @@ const homeLookupSystem = [
   "Resolve scope only in this turn. For a whole-home lighting request or an adjustment without a location, set select_home to true, room_query to null and steps to []. The phone will supply eligible rooms for the action, including for themes.",
   "For a room name or location clue such as 'where I cook', set select_home to false and return the name or likely room type ('kitchen') in room_query. For an unresolved place, conflicting clues or an exclusion, use false and an empty room_query. For informational answers use false and null. Never execute during lookup.",
 ].join(" ");
+const timedPreviewSystem = [
+  "For temporary looks, choose duration_seconds. Honor an explicit duration exactly, converting units. The supported range is 1 second to 24 hours. For an unsupported duration, explain the limit and return no steps. A time shift is separate from the duration.",
+  "Otherwise infer the likely length from the activity and context. A quick novelty or joke might last 1–5 minutes, cooking dinner 45–60 minutes, and a movie about two hours. Use 30 minutes when there is no useful clue. Use the same duration across rooms for a single scene. Mention the duration briefly in text.",
+  "For cooking or other tasks choose a bright practical scene with suitable white tones. Use preview_room_scene_draft for an activity, even without a named color. Do not turn a timed request into an untimed adjustment.",
+].join(" ");
 const wholeHomeSystem =
   "The phone supplied the whole-home scope after exclusions. For a temporary adjustment, return exactly one step targeting all_eligible_rooms. This includes only rooms offering the chosen operation. Brightness and warmth only affect active adaptive rooms. A palette counts as one operation. Do not substitute a subset. If a narrower scope or exclusion has not been resolved, explain the limitation without steps.";
 const readFollowup = " The requested local reads are complete. Use their results in the paired hub data to answer this turn.";
@@ -345,6 +361,7 @@ function legacyPrompt(flags: string) {
   const selected = new Set(flags.split(","));
   if (selected.has("draft")) return sceneDesignSystem;
   return (selected.has("voice") ? voiceSystem : system) +
+    (selected.has("timed_previews") ? " " + timedPreviewSystem : "") +
     (selected.has("home_lookup") ? " " + homeLookupSystem : "") +
     (selected.has("whole_home") ? " " + wholeHomeSystem : "") +
     (selected.has("lookup") && !selected.has("home_lookup") ? " " + roomLookupSystem : "") +
@@ -561,6 +578,9 @@ export async function infer(
     ? { ...turn, targets: focusedRooms, selected: focusedRooms[0]?.ref }
     : turn;
   const offered = new Set(modelTurn.targets.flatMap((t) => t.tools));
+  // A sole-room lookup can already offer controls for the selected room.
+  const timedPreviews = !!turn.timed_previews && !!turn.voice_request &&
+    [...offered].some(timedPreview);
   const contract = relevantContract(turn.contract, offered);
   const names =
     draft || lookup
@@ -576,6 +596,7 @@ export async function infer(
   const flags = draft ? "draft" : [
     "assistant",
     ...(turn.voice_request || turn.whole_home_adjustments ? ["voice"] : []),
+    ...(timedPreviews ? ["timed_previews"] : []),
     ...(homeLookup ? ["home_lookup"] : turn.whole_home_adjustments ? ["whole_home"] : []),
     ...(lookup ? ["lookup"] : []),
     ...(soleRoom ? ["sole"] : []),
@@ -589,7 +610,12 @@ export async function infer(
         Object.fromEntries(
           Object.entries({
             ...lightingTools, ...procedures,
-            [scenePreview]: "One-minute unsaved scene. Supply 2–4 different #RRGGBB colors and brightness_percent (1–100). Use null for unused color slots. Colors cycle across lamps and start at a different swatch in each room.",
+            ...(timedPreviews ? {
+              set_room_color: "Temporary sRGB color at current brightness. Supply red, green, blue (0–255) and duration_seconds.",
+              try_room_offset: "Show a time-shifted look for duration_seconds. Use negative offset_minutes for earlier, positive for later.",
+            } : {}),
+            [scenePreview]: (timedPreviews ? "Unsaved scene for duration_seconds." : "One-minute unsaved scene.") +
+              " Supply 2–4 different #RRGGBB colors and brightness_percent (1–100). Use null for unused color slots. Colors cycle across lamps and start at a different swatch in each room.",
           }).filter(([id]) =>
             offered.has(id),
           ),
@@ -618,6 +644,7 @@ export async function infer(
     surfaces: turn.surfaces === true,
     outcomes: turn.outcomes === true,
     wholeHome: !lookup && turn.whole_home_adjustments,
+    timedPreviews,
     homeLookup,
     targets: modelTurn.targets,
     contract,

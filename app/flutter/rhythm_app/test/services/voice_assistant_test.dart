@@ -175,6 +175,7 @@ void main() {
   LightingChatHub hub(
           {bool requireApproval = false,
           bool legacy = false,
+          bool timed = false,
           bool unknown = false,
           Set<String> outside = const {},
           Set<String> inactive = const {},
@@ -237,6 +238,16 @@ void main() {
                         'effect': 'temporary_light_output',
                         'confirmation': 'session_probe_permission',
                         'invocation_path': '/api/assistant/operations/$op',
+                        if (timed && HomeAgentCatalog.previewTools.contains(op))
+                          'input_schema': {
+                            'properties': {
+                              'duration_seconds': {
+                                'type': 'integer',
+                                'minimum': 1,
+                                'maximum': 86400
+                              }
+                            }
+                          },
                         'requires_owner_approval': requireApproval
                       }
                   ]
@@ -562,6 +573,72 @@ void main() {
           i == 0 ? [255, 0] : [0, 255]);
     }
     expect(agent.receipts, ['acknowledged', 'acknowledged']);
+  });
+
+  test('duration goes to every room and stays outside the scene definition',
+      () async {
+    agent.supportsWholeHomeAdjustments = true;
+    agent.supportsTimedPreviews = true;
+    for (final id in ['a', 'b']) {
+      agent.add(id, HomeAgentCatalog.scenePreview, {
+        'color_1': '#FF5500',
+        'color_2': '#008833',
+        'brightness_percent': 45,
+        'duration_seconds': 2700
+      });
+    }
+    final reply = await ask('Give the whole house a dinner scene',
+        source: hub(timed: true));
+    expect(reply.text, 'Done.');
+    expect(agent.turns.single['timed_previews'], isTrue);
+    expect(writes, hasLength(2));
+    for (final write in writes) {
+      expect(write['duration_seconds'], 2700);
+      expect(write['scene'].toString(), isNot(contains('duration_seconds')));
+    }
+    writes.clear();
+    agent.steps.last['arguments']['duration_seconds'] = 30;
+    await ask('Give the whole house a dinner scene', source: hub(timed: true));
+    expect(writes, isEmpty);
+    expect(agent.events.last, 'cancel');
+  });
+
+  test('color and time shift keep their own duration and validation', () async {
+    agent.supportsWholeHomeAdjustments = true;
+    agent.supportsTimedPreviews = true;
+    agent.add('a', 'set_room_color',
+        {'red': 40, 'green': 100, 'blue': 50, 'duration_seconds': 45});
+    await ask('Make the kitchen green for 45 seconds',
+        source: hub(timed: true));
+    expect(writes.single['duration_seconds'], 45);
+    agent.steps.clear();
+    agent.add('a', 'try_room_offset',
+        {'offset_minutes': -60, 'duration_seconds': 720});
+    await ask('Show the Kitchen one hour earlier for 12 minutes',
+        source: hub(timed: true));
+    expect(writes.last['offset_minutes'], -60);
+    expect(writes.last['duration_seconds'], 720);
+    writes.clear();
+    for (final value in [0, 1.5, 86401, null, '60']) {
+      agent.steps.last['arguments']['duration_seconds'] = value;
+      await ask('Adjust the Kitchen', source: hub(timed: true));
+    }
+    expect(writes, isEmpty);
+  });
+
+  test('a timer requires both a supporting planner and a supporting hub',
+      () async {
+    agent.supportsWholeHomeAdjustments = true;
+    agent.add('a', 'set_room_color',
+        {'red': 20, 'green': 0, 'blue': 50, 'duration_seconds': 500});
+    await ask('Make Kitchen purple', source: hub(timed: true));
+    agent.supportsTimedPreviews = true;
+    await ask('Make Kitchen purple');
+    expect(writes, isEmpty);
+    agent.steps.last['arguments'].remove('duration_seconds');
+    await ask('Make Kitchen purple');
+    expect(agent.turns.every((t) => !t.containsKey('timed_previews')), isTrue);
+    expect(writes.single.containsKey('duration_seconds'), isFalse);
   });
 
   test('an invalid draft cannot supply its own scene or target', () async {
