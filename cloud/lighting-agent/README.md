@@ -68,6 +68,63 @@ The Cloudflare Agents SDK stores bounded progress in a SQLite Durable Object for
 
 OpenAI GPT-6.2 Sol powers lighting conversations, room lookup, scene palettes and photo interpretation through the Responses API. The Worker sends recent messages, selected display names and relevant lighting readings with `store: false`. For optional JPEGs sent to `POST /v2/photo`, it decodes and re-encodes the image before including it in the same request. In v2 the phone holds the transcript, and the conversation object stores structured outcomes. [OpenAI model details](https://developers.openai.com/api/docs/models/gpt-6.2-sol)
 
+### Test the lighting planner locally
+
+Run `tools/plan-lights` from the repository root with Flutter, Node 24+,
+the app's Flutter dependencies and this directory's `npm ci` dependencies.
+Set `OPENAI_API_KEY` in the shell or point `RHYTHM_PLANNER_ENV_FILE` at a
+local file containing that key. The provider key stays on the server.
+
+```sh
+tools/plan-lights
+# Or run one or more commands in the terminal
+tools/plan-lights "Switch everything off" "Warm up the kitchen"
+```
+
+Open <http://127.0.0.1:4717/>. Set `PORT` to change the port. Enter a phrase
+and press Enter. The page shows the proposed operations and room coverage.
+View JSON shows the phone's scoped turn and the validated decision. Select
+a recent run to inspect it again without making another model call.
+
+The page uses the checkout's voice room matching and v2 planner with the
+same model settings as the Worker, including any `RHYTHM_CHAT_MODEL`
+override. It sends commands and synthetic lighting context to OpenAI.
+Normal API charges apply. A room lookup can require a second call. Each run
+starts from the selected sample state and stops before any plan is prepared
+or executed. Only temporary lighting tools are available. There is no paired
+hub, audio input or account connection. The next run picks up TypeScript
+prompt edits. Restart for Dart edits and refresh for page edits.
+
+### Whole-home voice adjustments
+
+When `/v2/open` advertises `whole_home_adjustments`, the phone can resolve
+a home request directly or let the model choose `select_home` during
+room lookup. An immediate voice adjustment without a location defaults
+to the whole home. An unknown room or an unresolved exclusion does not.
+A lookup cannot change a light. The phone resolves
+exclusions, collects readings and offers operations for eligible rooms.
+The planner can use `all_eligible_rooms` to apply one temporary adjustment
+to that set. The Worker expands it to individual targets. Named room plans
+can also cover the offered rooms, with a single step per target. Existing
+payload size checks still apply. A phone connected to an older Worker
+declines incomplete whole-home proposals before dispatch.
+
+For a voice theme, a hub offering `preview_room_scene_draft` can audition
+an unsaved scene for one minute. The model chooses two to four distinct
+RGB colors and a brightness. The Worker rotates the starting color by
+eligible room. The phone builds the scene definition locally. The hub
+cycles the palette across independently controlled lights, while grouped
+outputs can show one color. A specific single color uses `set_room_color`.
+These trials do not save a scene or replace a room's Mood binding.
+
+The phone checks the expanded room set, arguments and ownership, then
+prepares and claims the temporary steps as a batch. Each room keeps its own
+digest, single-use claim and receipt. Cloud validation is atomic. Physical
+commands can still fail independently. The phone reports room counts and
+does not repeat commands whose results are unknown. Worker logs summarize
+room acknowledgements and fresh readings separately. Saved settings still
+require review in the app.
+
 ## Hub plans and engine evaluations
 
 A Worker that returns `document_plans` at open accepts a projected hub contract with each turn. The phone selects paired plan and apply operations for the current targets and binds household identifiers locally. The model returns strict structured output. The Worker validates nested arguments against each offered operation's schema and the hub computes the preview for native review. On the proposal route, updated clients include the projected `contract` beside `id` and `step`. Existing clients can still submit the original room tuning proposal.
