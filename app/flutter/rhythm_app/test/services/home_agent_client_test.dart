@@ -39,6 +39,15 @@ void main() {
   });
   tearDown(() => client.close());
 
+  test('light choices require an explicit capability on every open', () async {
+    response['light_choices'] = true;
+    expect(await client.openSession(), isTrue);
+    expect(client.supportsLightChoices, isTrue);
+    response.remove('light_choices');
+    expect(await client.openSession(), isTrue);
+    expect(client.supportsLightChoices, isFalse);
+  });
+
   test('text and photos use the OpenAI protocol; progress survives a rollback',
       () async {
     expect(await client.openSession(), isTrue);

@@ -50,6 +50,27 @@ void main() {
     }
   });
 
+  test('a bathroom alias beats a prefix and defers to an exact room name',
+      () async {
+    final rooms = {'a': 'Guest', 'b': 'Guest Bath'};
+    final catalog = await load(rooms);
+    expect(catalog.roomsIn('Lights in the guest bathroom').single.id, 'b');
+    expect(catalog.roomsMatching('guest bathroom').single.id, 'b');
+    final exact = await load({...rooms, 'c': 'Guest Bathroom'});
+    expect(exact.roomsIn('Lights in the guest bathroom').single.id, 'c');
+    expect(exact.roomsIn('Lights in the guest bath').single.id, 'b');
+  });
+
+  test('a bulb name takes precedence over its position', () async {
+    final catalog = await load({'a': 'Study'});
+    final bulbs = [
+      for (final name in ['Light 3', 'Sconce', 'Table lamp'])
+        AgentTarget('ref', 'fixture', name, 'l', {})
+    ];
+    expect(catalog.lightAnswer('Light #3', bulbs), bulbs.first);
+    expect(catalog.lightAnswer('third', bulbs), bulbs.last);
+  });
+
   test('duplicate labels survive reordering and keep real numbered names',
       () async {
     final names = {

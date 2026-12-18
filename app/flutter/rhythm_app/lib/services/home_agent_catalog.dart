@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:json_schema_builder/json_schema_builder.dart';
 import 'package:flutter/painting.dart' show Color, HSVColor;
@@ -11,6 +12,7 @@ import 'home_agent_client.dart';
 import 'lighting_chat_service.dart';
 
 part 'home_agent_documents.dart';
+part 'home_agent_lights.dart';
 
 class AgentTarget {
   AgentTarget(this.ref, this.id, this.name, this.kind, this.tools);
@@ -202,6 +204,9 @@ class HomeAgentCatalog {
           .toList();
       if (exact.isNotEmpty) return exact;
     }
+    final aliases =
+        rooms.where((room) => _roomAliases(room).contains(phrase)).toList();
+    if (aliases.isNotEmpty) return aliases;
     if (const {'room', 'rooms', 'home', 'house', 'lights'}.contains(phrase)) {
       return [];
     }
@@ -415,12 +420,24 @@ class HomeAgentCatalog {
 
   late final Map<String, List<AgentTarget>> _names = _targetNames();
 
+  // A long room description must win over a shorter room at its start.
+  // Never let a spelling variant displace a real room with that name.
+  Iterable<String> _roomAliases(AgentTarget room) sync* {
+    final name = room.name.toLowerCase();
+    final alias = name.replaceAllMapped(
+        RegExp(r'\bbath(room)?\b'), (m) => m[1] == null ? 'bathroom' : 'bath');
+    if (alias != name && !rooms.any((r) => r.name.toLowerCase() == alias)) {
+      yield alias;
+    }
+  }
+
   Map<String, List<AgentTarget>> _targetNames() {
     final groups = <String, List<AgentTarget>>{};
     for (final target in targets.values) {
       final aliases = {target.name.toLowerCase()};
       if (target.kind == 'r') {
         aliases.add(targetLabel(target).toLowerCase());
+        aliases.addAll(_roomAliases(target));
       }
       for (final alias in aliases) {
         groups.putIfAbsent(alias, () => []).add(target);
@@ -450,6 +467,32 @@ class HomeAgentCatalog {
       }
     }
     return [];
+  }
+
+  List<AgentTarget> ambiguousTargets(String prompt) {
+    if (_names.isEmpty) return [];
+    for (final match in _namePattern.allMatches(prompt)) {
+      final group = _names[match[0]!.toLowerCase()]!;
+      if (group.length > 1) return group;
+    }
+    return [];
+  }
+
+  String choiceLabel(AgentTarget target) {
+    final node = hub.nodes.where((n) => n.id == target.id).firstOrNull;
+    final kind = switch (target.kind) {
+      'r' => 'Room',
+      'm' => 'Sensor',
+      'l' => node?.kind.isLightDevice == true ? 'Light' : 'Device',
+      'c' => 'Scene',
+      's' => 'Schedule',
+      'b' => 'Binding',
+      'p' => 'Profile',
+      _ => 'Home'
+    };
+    final room = _roomsById[node?.parentId];
+    return [targetLabel(target), kind, if (room != null) targetLabel(room)]
+        .join(' · ');
   }
 
   String resolveRoomMention(String prompt, AgentTarget chosen) {
@@ -876,6 +919,14 @@ class HomeAgentCatalog {
       throw StateError('Target or capability changed');
     }
     final args = CustomerAction.from(step['arguments'] as Map);
+    final white = op == AgentLights.operation && target.kind == 'l'
+        ? AgentLights.whiteTemperature(args)
+        : null;
+    ({
+      AgentTarget room,
+      CustomerAction settings,
+      CustomerAction inherited
+    })? whiteEdit;
     CustomerAction proof = {};
     late CustomerAction dispatch;
     late String description, operation;
@@ -955,6 +1006,11 @@ class HomeAgentCatalog {
               'The change no longer matches the hub contract.');
         }
         final props = descriptor.inputSchema['properties'] as Map;
+        if (white != null) {
+          final resolved = await _whiteSettings(target, args, white);
+          whiteEdit = resolved;
+          params['profile_settings'] = resolved.settings;
+        }
         // Reopening an existing review can precede its first inference turn.
         // Recover aliases in saved lighting documents from current local reads.
         if (_client.supportsFullConfiguration &&
@@ -971,7 +1027,9 @@ class HomeAgentCatalog {
               : null;
           _documents(target, settings, room, null);
         }
-        params.addAll(_resolveReferences(args) as CustomerAction);
+        if (white == null) {
+          params.addAll(_resolveReferences(args) as CustomerAction);
+        }
         if (_targetKey(descriptor) case final field?) params[field] = target.id;
         // A full saved document carries its own ID as well as the route target.
         final def =
@@ -1025,7 +1083,36 @@ class HomeAgentCatalog {
         comparison = CustomerAction.from(raw);
       }
       final before = preview['before'];
-      if (generated) {
+      if (white != null && whiteEdit != null) {
+        final whiteRoom = whiteEdit.room;
+        final current = before?['current'];
+        final after = preview['after'];
+        final overrides = whiteEdit.settings['profile_overrides'] as Map;
+        final effective = current?['effective_profile_settings'];
+        if (operation != 'apply_node_preferences_edit' ||
+            current?['node_id'] != target.id ||
+            current?['parent_id'] != whiteRoom.id ||
+            current?['local_profile_settings'] is! Map ||
+            effective is! Map ||
+            !AgentLights.sameSettings(
+                effective['profile_overrides'] ?? {}, whiteEdit.inherited) ||
+            after?['node_id'] != target.id ||
+            !_sameJson(preview['affected_rooms'], [whiteRoom.id]) ||
+            !AgentLights.sameSettings(after?['local_profile_settings'], {
+              ...current['local_profile_settings'] as Map,
+              'profile_overrides': {
+                ...?current['local_profile_settings']['profile_overrides']
+                    as Map?,
+                ...overrides
+              }
+            })) {
+          throw const FormatException(
+              'The hub returned a different light or setting. Request a fresh review.');
+        }
+        title = 'Fixed white · $white K';
+        detail =
+            'Only this light in ${targetLabel(whiteRoom)} will use this white during Day and Sleep. Brightness and power keep their current settings.';
+      } else if (generated) {
         if (before is! Map ||
             !before.containsKey('current') ||
             before['current'] != null) {

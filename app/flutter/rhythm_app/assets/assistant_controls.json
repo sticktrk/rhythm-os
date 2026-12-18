@@ -305,6 +305,7 @@
           "enum": [
             "explain_room",
             "choose_room",
+            "choose_light",
             "day_comparison",
             "color_timeline",
             "try_now",

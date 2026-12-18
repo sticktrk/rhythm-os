@@ -16,9 +16,10 @@ import 'package:rhythm_app/widgets/assistant_chat_widgets.dart';
 import 'package:rhythm_sdk/rhythm_sdk.dart';
 
 class TestAgent extends HomeAgentClient {
-  TestAgent()
+  TestAgent({String? account})
       : super(Uri.https('fixture.invalid'), 'home', 'fixture', () => 'fixture',
-            () => true) {
+            () => true,
+            accountId: account) {
     session = 'session';
   }
   final calls = <(String, CustomerAction, Uint8List?)>[];
@@ -148,6 +149,70 @@ void main() {
     await t.pumpAndSettle();
   }
 
+  Future<void> reopen(WidgetTester t, TestAgent next) async {
+    await t.pumpWidget(const SizedBox.shrink());
+    client = next;
+    await open(t);
+  }
+
+  testWidgets('reopening restores scoped text and privacy without resending',
+      (t) async {
+    client = TestAgent(account: 'resident')..supportsFullConfiguration = true;
+    await open(t);
+    await send(t, 'Tell me about the Hall');
+    await t.tap(find.byTooltip('More options'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Stop sharing lighting settings'));
+    await t.pumpAndSettle();
+
+    await reopen(
+        t, TestAgent(account: 'resident')..supportsFullConfiguration = true);
+    expect(find.text('Tell me about the Hall'), findsOneWidget);
+    expect(find.text(client.answer), findsOneWidget);
+    expect(client.calls.map((call) => call.$1), ['status']);
+    await send(t, 'And there?');
+    final next = client.calls.singleWhere((call) => call.$1 == 'turn').$2;
+    expect(next['selected'], client.reference('r', 'c'));
+    expect(next['messages'], [
+      {'role': 'user', 'text': 'And there?'}
+    ]);
+    expect(next['targets'].toString(), isNot(contains('Hall')));
+
+    await reopen(t, TestAgent(account: 'someone else'));
+    expect(find.text('And there?'), findsNothing);
+    await send(t, 'What is the light like?');
+    await reopen(t, TestAgent(account: 'someone else')..session = 'rotated');
+    expect(find.text('What is the light like?'), findsNothing);
+  });
+
+  testWidgets('only complete resolved exchanges enter a follow-up', (t) async {
+    client.supportsRoomLookup = true;
+    client.roomQuery = '';
+    await open(t);
+    await send(t, 'How bright is it?');
+    await send(t, 'The first one');
+    client.roomQuery = null;
+    await send(t, 'And how warm?');
+    final messages = client.calls.last.$2['messages'] as List;
+    expect(messages, [
+      {
+        'role': 'user',
+        'text': 'How bright is it? (${client.reference('r', 'b')})'
+      },
+      {'role': 'assistant', 'text': client.answer},
+      {'role': 'user', 'text': 'And how warm?'},
+    ]);
+
+    for (var i = 0; i < 5; i++) {
+      await send(t, 'Question $i');
+    }
+    final recent = client.calls.last.$2['messages'] as List;
+    expect(recent, hasLength(7));
+    expect(recent.first, {'role': 'user', 'text': 'Question 1'});
+    expect(recent.last, {'role': 'user', 'text': 'Question 4'});
+    expect(find.text('Question 4').hitTestable(), findsOneWidget);
+  });
+
   testWidgets(
       'the app opens the home agent and sends the first turn through it',
       (t) async {
@@ -271,6 +336,10 @@ void main() {
             .where((c) => c.$1 == 'receipt')
             .map((c) => c.$2['outcome']),
         ['observed', 'observed']);
+    await send(t, 'What time is sunset?');
+    expect(find.byType(AssistantReviewCard), findsNothing);
+    expect(find.text('What time is sunset?'), findsOneWidget);
+    expect(client.calls.where((call) => call.$1 == 'claim'), hasLength(2));
   });
   group('conversational room detection', () {
     List<CustomerAction> turns() =>
@@ -360,7 +429,7 @@ void main() {
     });
 
     testWidgets(
-        'a typed room answer grounds the original request without a picker',
+        'the room picker also accepts a typed answer for the original request',
         (t) async {
       enableLookup(query: '');
       proposeBrightness();
@@ -370,8 +439,8 @@ void main() {
       expect(turns(), hasLength(1));
       expect(calls, isEmpty);
       expect(find.textContaining('Which room'), findsOneWidget);
-      expect(find.textContaining('1. Dining'), findsOneWidget);
-      expect(find.byType(ChoiceChip), findsNothing);
+      expect(find.textContaining('1. Dining'), findsNothing);
+      expect(find.widgetWithText(ActionChip, 'Dining'), findsOneWidget);
       client.roomQuery = 'unmapped place';
       await send(t, 'The loft');
       expect(turns().last['messages'], [
@@ -1082,6 +1151,20 @@ void main() {
       });
     });
     Finder slider() => find.byType(Slider);
+    testWidgets('a new turn retires the old slider and its action', (t) async {
+      await open(t, initialRoomId: 'a');
+      await send(t, 'Keep the Kitchen brighter after dusk');
+      expect(slider(), findsOneWidget);
+      client.a2ui = null;
+      await send(t, 'How bright is it now?');
+      expect(slider(), findsNothing);
+      expect(find.text('Review change'), findsNothing);
+      expect(find.text('Keep the Kitchen brighter after dusk'), findsOneWidget);
+      client.a2ui = fixture();
+      await send(t, 'Try a different brightness');
+      expect(slider(), findsOneWidget);
+      expect(client.calls.where((call) => call.$1 == 'propose'), isEmpty);
+    });
     // ListView children are laid out lazily, so ensureVisible stops at the
     // estimated end of a long conversation.
     Future<void> reveal(WidgetTester t, Finder target) async {
@@ -1146,17 +1229,14 @@ void main() {
           findsOneWidget);
       expect(find.textContaining('At sunset (5:30 pm): 35% now, 45% after'),
           findsOneWidget);
-      // While the review is pending the surface cannot propose again.
-      expect(
-          t
-              .widget<FilledButton>(
-                  find.widgetWithText(FilledButton, 'Review change'))
-              .onPressed,
-          isNull);
+      expect(review, findsNothing);
+      expect(slider(), findsNothing);
       final apply = find.text('Apply reviewed steps');
       await reveal(t, apply);
       await t.tap(apply);
       await t.pumpAndSettle();
+      expect(review, findsNothing);
+      expect(slider(), findsNothing);
       expect(calls.singleWhere((c) => c.$1 == 'apply_room_tuning').$2,
           {'plan_id': 'hub-plan', 'confirmed': true});
       expect(client.calls.singleWhere((c) => c.$1 == 'receipt').$2['outcome'],
@@ -1454,6 +1534,7 @@ void main() {
     };
     await send(t, 'Show another room');
     expect(find.text('One hour earlier'), findsNothing);
+    expect(find.text('Desk lamp · Adaptation paused'), findsNothing);
   });
 
   group('change history', () {
@@ -1474,8 +1555,8 @@ void main() {
         'before_offset_minutes': 45,
         'after_offset_minutes': 0
       };
-      hub = LightingChatHub(rooms, {'adjust_room_brightness'},
-          (op, args) async {
+      hub =
+          LightingChatHub(rooms, {'adjust_room_brightness'}, (op, args) async {
         calls.add((op, args));
         return switch (op) {
           'read_change_history' => {
@@ -1517,7 +1598,8 @@ void main() {
       historyHub();
       await reviewUndo(t);
       expect(
-          find.text('Puts Kitchen back to how it was before “Room time offset”.'),
+          find.text(
+              'Puts Kitchen back to how it was before “Room time offset”.'),
           findsOneWidget);
       final json = find.byWidgetPredicate((w) =>
           w is SelectableText &&
@@ -1535,8 +1617,8 @@ void main() {
       await t.pumpAndSettle();
       expect(calls.where((c) => c.$1 == apply).single.$2,
           {'plan_id': 'undo-plan', 'confirmed': true});
-      expect(find.text('The hub restored the previous settings.'),
-          findsOneWidget);
+      expect(
+          find.text('The hub restored the previous settings.'), findsOneWidget);
     });
 
     for (final (key, value) in [
@@ -1555,8 +1637,7 @@ void main() {
       });
     }
 
-    testWidgets('change history is not offered without hub support',
-        (t) async {
+    testWidgets('change history is not offered without hub support', (t) async {
       historyHub(catalog: {'read_change_history', apply});
       await open(t);
       await t.tap(find.byTooltip('More options'));

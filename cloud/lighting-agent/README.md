@@ -90,7 +90,13 @@ require no provider credential.
 
 Residents can name a room, describe it, or refer back to the room they just discussed. The phone binds known names to opaque references for execution. When both client and Worker support `room_lookup`, the model can return a short room description such as `kitchen` for “where I cook.” The phone checks that description against the hub’s rooms. A unique match gets a grounded turn with the room’s name, available operations and readings. Each inference uses one request from the chat allowance.
 
-If a room is needed and the request is unclear, the phone asks for a name or number in chat and resumes the original request. The model’s lookup hint and the phone’s numbered room list stay out of durable progress. Whole-home and multi-room requests clear the previous room. The review shows the resolved target before a change can be applied.
+If the room is unclear, the phone offers room choices in chat and resumes the original request when the resident selects one. The model’s lookup hint and the phone’s choices stay out of durable progress. Whole-home and multi-room requests clear the previous room. The review shows the resolved target before a change can be applied.
+
+For one light in a known room, phones and Workers that support `light_choices` can use the `choose_light` outcome. It carries only the room reference. The phone shows the room’s lights and checks the selected light’s capabilities before review. A fixed white temperature uses equal minimum and maximum color temperatures on that light’s adaptive profiles. Group-only lights cannot use separate profile overrides.
+
+In remote chat, `show_lighting_card` can set `selectable` to offer room names, light names or supported white temperatures. A tap sends the selected label as a reply. Persistent changes still require the hub’s plan and owner approval.
+
+Only the current turn shows interactive controls. Unresolved reviews and receipts remain available separately. The phone keeps the last v2 conversation in memory for the same account, home, hub and session. It retains up to 80 text messages and sends at most three completed exchanges with a follow-up. Clear conversation removes this history. Closing the app process also drops the local text cache.
 
 ## Creating a whole-home scene
 

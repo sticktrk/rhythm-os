@@ -17,6 +17,8 @@ export const outcomeSchema = z.strictObject({
 export type OutcomeControl = z.infer<typeof outcomeSchema>;
 export const outcomeSystem =
   "The phone also offers outcome controls: explain_room for a local diagnosis, choose_room for a choice, day_comparison or color_timeline for viewing predictions, try_now to offer a temporary trial, and keep_or_revert to review an existing trial. Return outcome with component and the room reference, empty steps and no other control. Controls carry no settings or approval. When the resident asks for a lasting change propose a reviewed plan; its review already includes the comparison.";
+export const lightChoicesSystem =
+  "When a request concerns one light in this room and the resident still needs to select it, return the choose_light outcome with the included room reference and empty steps. This includes keeping one light white through its daily cycle, even if the room offers no tools. The phone shows the room’s own lights for selection. Never substitute a room-wide or temporary change.";
 
 // Room tuning values are household settings. The model only suggests a value;
 // the phone seeds names, readings and bounds locally into the surface.

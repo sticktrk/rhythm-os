@@ -14077,6 +14077,110 @@ void main() {
   });
 
   testWidgets(
+      'bulb Day white keeps brightness, respects capabilities and returns to Auto',
+      (tester) async {
+    _registerWidgetCleanup(tester);
+    final roomProvider = RoomProvider();
+    final api = _FakeRhythmServerApi()
+      ..profileConfigs = const [
+        RhythmCurveConfig(id: 'rhythm', name: 'Day'),
+        RhythmCurveConfig(id: 'sleep', name: 'Sleep'),
+      ];
+    final connection = _HelloRhythmConnection(api);
+    final provider = ServerSyncProvider(
+      connection: connection,
+      roomProvider: roomProvider,
+      homeProvider: _TestHomeProvider(const []),
+    );
+    addTearDown(provider.dispose);
+    addTearDown(roomProvider.dispose);
+    addTearDown(connection.dispose);
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.binding.setSurfaceSize(const Size(390, 1200));
+
+    connection.emitHello(RhythmHello.fromJson({
+      'capabilities': {
+        'api_schema_version': 2,
+        'features': [RhythmFeature.roomLightProfileOverrides],
+        'hubs': const <dynamic>[],
+      },
+      'nodes': [
+        for (final id in ['lamp', 'grouped', 'dimmer'])
+          {
+            'id': id,
+            'name': id,
+            'kind': 'light_device',
+            'state': 'active',
+            'rhythm_enabled': true,
+            'light_capabilities': {
+              'individual_profile_overrides': id != 'grouped',
+              if (id != 'dimmer')
+                'color_temperature': {'min_kelvin': 2700, 'max_kelvin': 5000},
+            },
+            'profile_settings': {
+              'profile_overrides': {
+                'rhythm': {'max_brightness': 72},
+              },
+            },
+          },
+      ],
+      'profiles': [for (final profile in api.profileConfigs) profile.toJson()],
+    }));
+    await tester.pump();
+    Future<void> open(String id) async {
+      await tester.pumpWidget(_buildTestApp(
+        roomProvider: roomProvider,
+        provider: provider,
+        child: LightScreen(
+          key: ValueKey(id),
+          showBackButton: true,
+          roomId: id,
+          roomName: id,
+          overrideScope: LightOverrideScope.bulb,
+        ),
+      ));
+      await tester.pumpAndSettle();
+    }
+
+    final white = find.byKey(const ValueKey('room-day-color-mode-white'));
+    await open('grouped');
+    expect(white, findsNothing);
+    await open('dimmer');
+    expect(white, findsNothing);
+    await open('lamp');
+    await tester.tap(white);
+    await tester.pumpAndSettle();
+    final slider = tester.widget<Slider>(find.descendant(
+      of: find.byKey(const ValueKey('room-day-white-temperature-slider')),
+      matching: find.byType(Slider),
+    ));
+    expect(slider.min, 2700);
+    expect(slider.max, 5000);
+    slider.onChanged!(4000);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    final call = api.nodeProfileOverrideCalls.single;
+    expect(call.nodeId, 'lamp');
+    expect(call.profileOverrides, {
+      'rhythm': {
+        'min_color_temp': 4000,
+        'max_color_temp': 4000,
+        'max_brightness': 72,
+      },
+    });
+
+    await tester.tap(find.byKey(const ValueKey('room-day-color-mode-natural')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(api.nodeProfileOverrideCalls.last.profileOverrides, {
+      'rhythm': {'max_brightness': 72},
+    });
+    expect(api.profileConfigSetCalls, isEmpty);
+  });
+
+  testWidgets(
       'room Low Glow saves an isolated day_idle override and returns to Auto',
       (tester) async {
     _registerWidgetCleanup(tester);
