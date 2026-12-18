@@ -891,6 +891,154 @@ async fn reviews_create_edit_and_delete_a_scene_and_reject_a_stale_deletion() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fixed_white_uses_reviewed_light_profiles_and_keeps_siblings_adaptive() {
+    use rhythm_core::RhythmMode;
+    use rhythm_os::commands;
+    use rhythm_os::storage::{FileStorage, Storage};
+    let (h, spy, room, lamps) = individually_routed_lamps();
+    let data = tempfile::tempdir().unwrap();
+    let storage = std::sync::Arc::new(FileStorage::new(data.path().to_str().unwrap()).unwrap());
+    let (runtime, routes) = {
+        let mut app = h.state.lock().unwrap();
+        app.storage = Some(storage.clone());
+        let routes = app.topology.periodic_light_nodes(&app.canonical_registry);
+        (app.hub_runtime().unwrap(), routes)
+    };
+    h.action(&room, "rhythm_on").unwrap();
+    for lamp in &lamps {
+        h.action(lamp, "rhythm_on").unwrap();
+    }
+    spy.set_any_lights_on(true);
+    let target = &lamps[2];
+    let read = |id: &str| commands::build_node_state(&h.state, id).unwrap();
+    let (_, live) = operation(&h, "read_lighting_state", json!({})).await;
+    let node = live["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["id"] == *target)
+        .unwrap();
+    assert_eq!(node["kind"], "light_device");
+    assert_eq!(node["parent_id"], room);
+    assert_eq!(
+        node["light_capabilities"]["individual_profile_overrides"],
+        true
+    );
+    assert!(node["profile_settings"].is_object());
+    let (_, settings) = operation(&h, "read_automation_settings", json!({})).await;
+    for (mode, profile) in [("day", "rhythm"), ("sleep", "sleep")] {
+        assert!(settings["modes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["mode"] == mode && m["active_profile_id"] == profile));
+        let (status, view) = operation(
+            &h,
+            "read_profile_curve",
+            json!({"view":"day","profile_id":profile,"samples_per_hour":1,"max_steps":1}),
+        )
+        .await;
+        assert_eq!(status, 200, "{view}");
+        assert_eq!(view["config"]["id"], profile);
+        assert!(
+            matches!(
+                view["config"]["curve"]["type"].as_str(),
+                Some("constant" | "super-gaussian")
+            ),
+            "{}",
+            view["config"]["curve"]
+        );
+    }
+    let render = |mode| {
+        commands::do_set_active_mode(&h.state, mode).unwrap();
+        h.action(&room, "on").unwrap();
+        spy.reset();
+        for route in routes.iter().filter(|r| r.emit_node_id == room) {
+            runtime.turn_on_room(&route.source_node_id).unwrap();
+        }
+        let calls = spy.turn_on_calls();
+        lamps.each_ref().map(|lamp| {
+            let command = &calls
+                .iter()
+                .find(|(id, _)| id == lamp)
+                .unwrap_or_else(|| panic!("Missing {lamp} from {calls:?}"))
+                .1;
+            (command.brightness, command.kelvin)
+        })
+    };
+    let sleep = render(RhythmMode::Sleep);
+    let day = render(RhythmMode::Day);
+    let original = read(target).room_profile;
+    spy.reset();
+    let white = json!({"min_color_temp":4000, "max_color_temp":4000});
+    let args = json!({"node_id":target, "profile_settings":{"profile_overrides":{"rhythm":white,"sleep":white}}});
+    let (status, preview) = operation(&h, "plan_node_preferences_edit", args).await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["before"]["current"]["node_id"], *target);
+    assert_eq!(preview["before"]["current"]["parent_id"], room);
+    assert!(preview["before"]["current"]["effective_profile_settings"].is_object());
+    assert_eq!(preview["affected_rooms"], json!([room]));
+    assert_eq!(
+        preview["after"]["local_profile_settings"]["profile_overrides"]["rhythm"],
+        white
+    );
+    let apply = "apply_node_preferences_edit";
+    let confirm = |plan: &Value| json!({"plan_id":plan["plan_id"],"confirmed":true});
+    assert_eq!(
+        operation(
+            &h,
+            apply,
+            json!({"plan_id":preview["plan_id"],"confirmed":false})
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(read(target).room_profile, original);
+    assert!(spy.turn_on_calls().is_empty() && spy.turn_off_calls().is_empty());
+    let (status, result) = operation(&h, apply, confirm(&preview)).await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["after"]["node_id"], *target);
+    assert_eq!(
+        result["after"]["local_profile_settings"],
+        preview["after"]["local_profile_settings"]
+    );
+    let saved = storage.load_rooms().unwrap();
+    let persisted = &saved.get(target).unwrap().profile_settings;
+    assert_eq!(*persisted, read(target).room_profile);
+    assert_eq!(persisted.profile_overrides.len(), 2);
+    for (mode, previous) in [(RhythmMode::Sleep, sleep), (RhythmMode::Day, day)] {
+        let current = render(mode);
+        assert_eq!(current[..2], previous[..2]);
+        assert_ne!(previous[2].1, 4000);
+        assert_eq!(current[2], (previous[2].0, 4000));
+    }
+    spy.reset();
+    for route in routes.iter().filter(|r| r.emit_node_id == room) {
+        runtime
+            .periodic_tick_node(&route.id, &route.source_node_id, 1.)
+            .unwrap();
+    }
+    let overnight = spy.turn_on_calls();
+    assert_eq!(overnight.len(), 3, "{:?}", spy.calls());
+    for (id, command) in overnight {
+        assert_eq!(command.kelvin == 4000, id == *target);
+        assert!(command.brightness < day[0].0);
+    }
+    let (status, undo) = operation(
+        &h,
+        "plan_revert_change",
+        json!({"change_id":result["change_id"]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{undo}");
+    assert_eq!(operation(&h, apply, confirm(&undo)).await.0, 200);
+    assert_eq!(read(target).room_profile, original);
+    assert_eq!(render(RhythmMode::Day), day);
+    assert_eq!(render(RhythmMode::Sleep), sleep);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn changing_a_node_preference_invalidates_the_review_and_does_not_overwrite_other_settings() {
     let (h, kitchen, _) = installation();
     let args = json!({"node_id":kitchen,"profile_settings":{"motion_activation_enabled":false}});
@@ -1469,8 +1617,12 @@ async fn live_offset_audition_can_be_absorbed_and_an_ended_audition_cannot_be_sa
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn partial_room_trials_restore_every_route_and_supersede_shared_lamps() {
+fn individually_routed_lamps() -> (
+    TestHarness,
+    std::sync::Arc<rhythm_core::spy_controller::SpyLightController>,
+    String,
+    [String; 3],
+) {
     let (h, spy) = TestHarness::with_spy_controller();
     let (rooms, devices) = rooms_with_lights(&[("one", "One"), ("two", "Two"), ("three", "Three")]);
     let h = h.with_discovery(rooms, devices);
@@ -1491,6 +1643,12 @@ async fn partial_room_trials_restore_every_route_and_supersede_shared_lamps() {
     for lamp in &lamps {
         rhythm_os::commands::do_canonical_assign_room(&h.state, lamp, Some(&room)).unwrap();
     }
+    (h, spy, room, lamps)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_room_trials_restore_every_route_and_supersede_shared_lamps() {
+    let (h, spy, room, lamps) = individually_routed_lamps();
     let rt = h.state.lock().unwrap().hub_runtime().unwrap();
     rt.lights_off_room(&room, None).unwrap();
     for lamp in &lamps {
