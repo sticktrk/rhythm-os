@@ -3,6 +3,7 @@ import { openAIConfiguration, type ModelTrace, type ProviderConfiguration } from
 import { lightingTools } from "../../../tools/app/supabase/functions/customer-assistant/lighting_tools.ts";
 import { lightingModelSettings } from "../../../tools/app/supabase/functions/_shared/lighting_model.ts";
 import {
+  lightChoicesSystem,
   outcomeSchema,
   outcomeSystem,
   surfaceSchema,
@@ -121,6 +122,7 @@ export const turnSchema = z
     room_lookup: z.boolean().optional(),
     surfaces: z.boolean().optional(),
     outcomes: z.boolean().optional(),
+    light_choices: z.boolean().optional(),
     sole_room: z.boolean().optional(),
     motion: z
       .strictObject({
@@ -281,7 +283,8 @@ function legacyPrompt(flags: string) {
     (selected.has("sole") ? " The phone confirmed selected is the home's only room. You may use it for a change with no location clue. Still look up any new location or ask about an unclear location." : "") +
     (selected.has("grounded") ? " The phone matched the room for this request to selected. Address the outstanding request using its offered operations and reading." : "") +
     (selected.has("surfaces") ? " " + surfaceSystem : "") +
-    (selected.has("outcomes") ? " " + outcomeSystem : "");
+    (selected.has("outcomes") ? " " + outcomeSystem : "") +
+    (selected.has("light_choices") ? " " + lightChoicesSystem : "");
 }
 
 export function replayLegacyInstructions(recorded: string, flags: string): string {
@@ -490,6 +493,11 @@ export async function infer(
     : turn;
   const offered = new Set(modelTurn.targets.flatMap((t) => t.tools));
   const contract = relevantContract(turn.contract, offered);
+  // The picker only takes a room reference. The phone resolves each lamp
+  // against the hub before offering an individual preference for review.
+  const included = modelTurn.targets.filter((t) => t.included);
+  const lightChoices = turn.outcomes === true && turn.light_choices === true &&
+    included.length === 1 && included[0].ref.startsWith("r_");
   const names =
     draft || lookup
       ? []
@@ -508,6 +516,7 @@ export async function infer(
     ...(groundedRoom ? ["grounded"] : []),
     ...(turn.surfaces ? ["surfaces"] : []),
     ...(turn.outcomes ? ["outcomes"] : []),
+    ...(lightChoices ? ["light_choices"] : []),
   ].join(",");
   const instructions = legacyPrompt(flags) + (draft ? "" :
       toolDefinitions +
@@ -540,6 +549,7 @@ export async function infer(
     lookup,
     surfaces: turn.surfaces === true,
     outcomes: turn.outcomes === true,
+    lightChoices,
     targets: modelTurn.targets,
     contract,
   };
@@ -652,6 +662,7 @@ export async function infer(
     if (turn.outcomes === true && result.outcome != null) {
       const control = outcomeSchema.parse(result.outcome);
       if (
+        (control.component === "choose_light" && !lightChoices) ||
         result.steps.length ||
         result.surface != null ||
         result.room_query != null ||

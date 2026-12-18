@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { infer, turnSchema, validateSteps, type Turn } from "../src/planner.ts";
+import {
+  documentProposalSchema,
+  infer,
+  turnSchema,
+  validateSteps,
+  type Turn,
+} from "../src/planner.ts";
 import { expandSurface, proposeSchema } from "../src/surface.ts";
 
 const room = "r_" + "1".repeat(24),
@@ -658,7 +664,6 @@ test("a selected hub's typed plan controls schema, guidance, and the proposed do
     assert.match(JSON.stringify(request.text.format.schema),/plan_example_room_curve/);
   }),request);
   assert.deepEqual(JSON.parse(JSON.stringify(decision.steps)),[{target:room,operation:planId,arguments:doc}]);
-  const {documentProposalSchema}=await import("../src/planner.ts");
   const proposal = (args:unknown, operation=planId) => ({
     id:crypto.randomUUID(),step:{target:room,operation,arguments:args},contract:request.contract,
   });
@@ -758,6 +763,78 @@ test("outcome controls stay attached to an offered room and cannot carry a write
   assert.equal((await plan(modelReply({text:"Advice",steps:[],outcome}),{...request,outcomes:undefined})).outcome,undefined);
 });
 
+
+test("an opted-in single room offers a light picker without granting writes", async () => {
+  const target = { ref: room, included: true, tools: [] };
+  const other = { ...target, ref: "r_" + "a".repeat(24), included: false };
+  const request = turnSchema.parse({
+    ...turn,
+    messages: [{ role: "user", text: "Keep one lamp white every day." }],
+    targets: [target, other],
+    outcomes: true,
+    light_choices: true,
+  });
+  const outcome = { component: "choose_light", target: room };
+  const answer = { text: "Choose a lamp.", steps: [], outcome };
+  const provider = modelReply(answer, (body) => {
+    assert.match(String(body.input[0].content), /choose_light/);
+    const { text } = body as unknown as { text: { format: { schema: object } } };
+    assert.match(JSON.stringify(text.format.schema), /choose_light/);
+  });
+  assert.deepEqual(await plan(provider, request), answer);
+  const withTools = { ...target, tools: ["adjust_room_brightness"] };
+  const supported = { ...request, targets: [withTools] };
+  assert.deepEqual(await plan(provider, supported), answer);
+  for (const unsupported of [
+    { ...request, light_choices: undefined },
+    { ...request, targets: [other] },
+    { ...request, targets: [target, { ...other, included: true }] },
+  ]) {
+    await plan(modelReply({ text: "Which light?", steps: [] }, (body) =>
+      assert.doesNotMatch(JSON.stringify(body), /choose_light/)
+    ), unsupported);
+    await assert.rejects(plan(modelReply(answer), unsupported), /invalid_outcome_control/);
+  }
+  assert.equal((await plan(modelReply(answer), { ...request, outcomes: false })).outcome, undefined);
+  for (const invalid of [
+    { ...answer, outcome: { ...outcome, target: other.ref } },
+    { ...answer, outcome: { ...outcome, node_id: "untrusted" } },
+    { ...answer, steps: [step(room, "adjust_room_brightness", { delta_percent: 10 })] },
+  ]) {
+    await assert.rejects(plan(modelReply(invalid), supported));
+  }
+});
+
+test("the existing proposal route accepts a light's two scoped white overrides", () => {
+  const operation = "plan_node_preferences_edit";
+  const step = {
+    target: "l_" + "b".repeat(24),
+    operation,
+    arguments: {
+      profile_settings: {
+        profile_overrides: {
+          ["p_" + "c".repeat(24)]: { min_color_temp: 3500, max_color_temp: 3500 },
+          ["p_" + "d".repeat(24)]: { min_color_temp: 3500, max_color_temp: 3500 },
+        },
+      },
+    },
+  };
+  const contract = {
+    operations: [{
+      id: operation, description: "Edit preferences.", guidance_topics: [],
+      input_schema: {
+        type: "object", required: [], additionalProperties: false,
+        properties: { profile_settings: { type: "object" } },
+      },
+    }],
+    guidance_topics: [],
+  };
+  const proposal = { id: crypto.randomUUID(), step, contract };
+  assert.deepEqual(documentProposalSchema.parse(proposal).step, step);
+  assert.equal(documentProposalSchema.safeParse({
+    ...proposal, step: { ...step, arguments: { ...step.arguments, node_id: "raw-id" } },
+  }).success, false);
+});
 
 test("the model reads selected full documents and uses their names without treating them as instructions", async () => {
   const second = "c_" + "a".repeat(24);

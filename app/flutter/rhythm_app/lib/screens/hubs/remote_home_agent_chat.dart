@@ -202,7 +202,7 @@ class _RemoteHomeAgentChatState extends State<RemoteHomeAgentChat>
     if (messageAdded || newReview) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (_live && _scroll.hasClients) {
-          _scroll.jumpTo(_scroll.position.maxScrollExtent);
+          _scroll.jumpTo(_scroll.position.minScrollExtent);
         }
       });
     }
@@ -399,6 +399,53 @@ class _RemoteHomeAgentChatState extends State<RemoteHomeAgentChat>
   static const _disclosure =
       'OpenAI processes chat messages, photos, and information the assistant reads from your hub. Persistent changes require the hub owner’s approval.';
 
+  Widget _choices(RemoteHomeAgentCard card) {
+    // A choice is a normal text reply. Two controls with the same name can't
+    // identify a particular light or room, even across separate cards.
+    String key(String name) =>
+        name.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
+    final names = _state!.messages.last.cards
+        .where((c) => c.selectable)
+        .expand((c) => c.items)
+        .map(key)
+        .toList();
+    bool unique(String item) =>
+        key(item).isNotEmpty &&
+        names.indexOf(key(item)) == names.lastIndexOf(key(item));
+    return ValueListenableBuilder(
+      valueListenable: _input,
+      builder: (context, draft, _) {
+        final enabled = _canSend && draft.text.isEmpty && _photo == null;
+        return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Wrap(spacing: 8, children: [
+            for (final item in card.items)
+              ActionChip(
+                label: Text(item),
+                onPressed: enabled && unique(item) ? () => _send(item) : null,
+              )
+          ]),
+          if (!card.items.every(unique))
+            const AssistantNote(
+                'Some names match more than one item. Describe which one you mean.'),
+        ]);
+      },
+    );
+  }
+
+  Widget _card(RemoteHomeAgentCard card) => Padding(
+        padding: const EdgeInsets.only(bottom: 10),
+        child: AssistantReviewCard(children: [
+          Builder(
+              builder: (context) => Text(card.title,
+                  style: Theme.of(context).textTheme.titleMedium)),
+          if (card.body.isNotEmpty) AssistantNote(card.body),
+          if (card.selectable)
+            _choices(card)
+          else
+            for (final item in card.items) Text(item),
+        ]),
+      );
+
   @override
   Widget build(BuildContext context) {
     final state = _state;
@@ -426,9 +473,9 @@ class _RemoteHomeAgentChatState extends State<RemoteHomeAgentChat>
         ],
         body: Column(children: [
           Expanded(
-            child: ListView(
+            child: AssistantChatList(
               controller: _scroll,
-              padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
+              hasMessages: state?.messages.isNotEmpty == true,
               children: [
                 if (state?.messages.isEmpty == true)
                   LightingChatWelcome(
@@ -448,16 +495,18 @@ class _RemoteHomeAgentChatState extends State<RemoteHomeAgentChat>
                               : '${message.text}\nPhoto attached'
                           : message.text,
                     ),
-                  for (final card in message.cards)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 10),
-                      child: AssistantReviewCard(children: [
-                        Text(card.title,
-                            style: Theme.of(context).textTheme.titleMedium),
-                        if (card.body.isNotEmpty) AssistantNote(card.body),
-                        for (final item in card.items) Text(item),
-                      ]),
-                    ),
+                  if (!message.resident &&
+                      message.id == state?.messages.last.id)
+                    for (final card in message.cards) _card(card)
+                  else if (message.text.isEmpty && !message.photo)
+                    for (final card in message.cards)
+                      AssistantMessageBubble(
+                          resident: false,
+                          text: [
+                            card.title,
+                            if (card.body.isNotEmpty) card.body,
+                            ...card.items
+                          ].join('\n')),
                 ],
                 if (state?.remoteAvailable == false ||
                     state?.error == 'remote_mcp_unavailable')
