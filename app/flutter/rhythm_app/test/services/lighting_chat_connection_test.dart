@@ -110,6 +110,109 @@ void main() {
   });
 
   test(
+      'agent access exposes only matching light preferences and respects revocation',
+      () async {
+    FlutterSecureStorage.setMockInitialValues({
+      'lighting-chat/resident/instance':
+          '{"id":"issued","token":"fixture-agent"}'
+    });
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    const plan = 'plan_node_preferences_edit';
+    const apply = 'apply_node_preferences_edit';
+    var hash = 'current', tier = 'persistent_change';
+    var revoked = false;
+    server.listen((req) async {
+      expect(req.headers.value('authorization'), 'Bearer fixture-agent');
+      final msg = jsonDecode(await utf8.decoder.bind(req).join()) as Map;
+      final method = msg['method'];
+      final res = req.response;
+      if (method == 'notifications/initialized') {
+        res.statusCode = 202;
+      } else if (method == 'resources/read' && revoked) {
+        res.statusCode = 401;
+      } else {
+        final result = switch (method) {
+          'initialize' => {
+              'protocolVersion': '2025-06-18',
+              'capabilities': {'resources': {}}
+            },
+          'tools/list' => {
+              'tools': [
+                for (final name in [
+                  'explain_room_output',
+                  plan,
+                  apply,
+                  'plan_scene_edit'
+                ])
+                  {'name': name}
+              ]
+            },
+          'tools/call' => {
+              'content': [
+                {
+                  'type': 'text',
+                  'text':
+                      '{"server_instance_id":"instance","contract_sha256":"current","nodes":[]}'
+                }
+              ]
+            },
+          'resources/read' => {
+              'contents': [
+                {
+                  'uri': msg['params']['uri'],
+                  'mimeType': 'application/json',
+                  'text': jsonEncode({
+                    'contract_sha256': hash,
+                    'operations': [
+                      {
+                        'id': plan,
+                        'tier': 'read',
+                        'input_schema': {
+                          'required': ['node_id']
+                        }
+                      },
+                      {'id': apply, 'tier': tier},
+                      {'id': 'plan_scene_edit', 'tier': 'read'}
+                    ]
+                  })
+                }
+              ]
+            },
+          _ => throw StateError('Unexpected request'),
+        };
+        res.headers.contentType = ContentType.json;
+        res.write(
+            jsonEncode({'id': msg['id'], 'jsonrpc': '2.0', 'result': result}));
+      }
+      await res.close();
+    });
+    final connection = LightingChatConnection(
+        baseUrl: 'http://127.0.0.1:${server.port}',
+        ownerToken: null,
+        local: false,
+        accountId: 'resident',
+        instance: 'instance',
+        current: () => true);
+    Future<LightingChatHub> open() async {
+      final hub = await connection.open();
+      addTearDown(hub.close);
+      return hub;
+    }
+
+    final hub = await open();
+    expect(hub.contract?.operations.map((op) => op.id), [plan, apply]);
+    expect(hub.contract?.operation(plan)?.inputSchema['required'], ['node_id']);
+    hash = 'stale';
+    expect((await open()).contract, isNull);
+    hash = 'current';
+    tier = 'owner_only';
+    expect((await open()).contract, isNull);
+    revoked = true;
+    await expectLater(open(), throwsA(LightingChatAccessIssue.revoked));
+  });
+
+  test(
       'a verified owner discovers and applies through the operation route, and a non-owner falls back to agent access',
       () async {
     FlutterSecureStorage.setMockInitialValues({});
@@ -201,8 +304,8 @@ void main() {
     await expectLater(
         hub.call('apply_room_tuning_plan',
             {'plan_id': 'rejected', 'confirmed': true}),
-        throwsA(isA<DioException>().having(
-            (e) => e.response?.statusCode, 'status', 409)));
+        throwsA(isA<DioException>()
+            .having((e) => e.response?.statusCode, 'status', 409)));
     expect(requests.where((r) => r.contains('/mcp') || r.contains('agent')),
         isEmpty);
 

@@ -81,7 +81,10 @@ class LightingProposal {
 
 class LightingChatHub {
   LightingChatHub(this.rooms, this.tools, this.call, this.close,
-      {this.contract, this.canUndo = false, this.catalog = const {}, this.nodes = const []});
+      {this.contract,
+      this.canUndo = false,
+      this.catalog = const {},
+      this.nodes = const []});
   final RhythmAssistantContract? contract;
   final bool canUndo;
   final Set<String> catalog;
@@ -217,8 +220,6 @@ class LightingChatHub {
     }
     return null;
   }
-
-
 }
 
 enum LightingChatAccessIssue implements Exception {
@@ -419,6 +420,9 @@ class LightingChatConnection {
           !tools.contains('explain_room_output')) {
         throw const FormatException('Incompatible lighting hub');
       }
+      final contract =
+          await _lightPreferences(mcp, tools, topology.contractSha256);
+      _check();
       return LightingChatHub(topology.nodes.where((n) => n.isRoom).toList(),
           LightingProposal.supported.intersection(tools), (op, args) async {
         _check();
@@ -427,12 +431,51 @@ class LightingChatConnection {
         return result;
       }, mcp.close,
           canUndo: tools.contains('undo_room_trial'),
+          contract: contract,
           catalog: tools,
           nodes: topology.nodes);
     } catch (_) {
       mcp.close();
       rethrow;
     }
+  }
+
+  // A contract can list more operations than this credential can use. Only
+  // expose the advertised preference pair to the document planner.
+  Future<RhythmAssistantContract?> _lightPreferences(
+      RhythmMcpApi mcp, Set<String> tools, String topologyHash) async {
+    const plan = 'plan_node_preferences_edit';
+    const apply = 'apply_node_preferences_edit';
+    if (!tools.containsAll({plan, apply})) return null;
+    final RhythmAssistantContract? contract;
+    try {
+      contract = await mcp.readAssistantContract();
+    } on FormatException {
+      // An older resource provider can lack this optional contract. Credential
+      // errors still propagate through the normal reconnect flow.
+      return null;
+    }
+    if (contract == null ||
+        (topologyHash.isNotEmpty && contract.contractSha256 != topologyHash)) {
+      return null;
+    }
+    final preview = contract.operation(plan);
+    final commit = contract.operation(apply);
+    if (preview == null ||
+        commit == null ||
+        preview.location != 'hub' ||
+        commit.location != 'hub' ||
+        preview.tier != RhythmAssistantTier.read ||
+        commit.tier != RhythmAssistantTier.persistentChange) {
+      return null;
+    }
+    return RhythmAssistantContract(
+        schemaVersion: contract.schemaVersion,
+        contractSha256: contract.contractSha256,
+        serverVersion: contract.serverVersion,
+        topologySnapshotPath: contract.topologySnapshotPath,
+        operations: [preview, commit],
+        guidanceTopics: contract.guidanceTopics);
   }
 }
 
