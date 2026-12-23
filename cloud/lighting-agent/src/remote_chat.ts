@@ -66,7 +66,11 @@ const surface = z.object({
   title: z.string().trim().min(1).max(100),
   body: z.string().trim().max(500).optional(),
   items: z.array(z.string().trim().min(1).max(140)).max(6),
-});
+  selectable: z.boolean().optional(),
+}).refine(({ selectable, items }) =>
+  !selectable || (items.length > 0 &&
+    new Set(items.map((name) => name.toLowerCase())).size === items.length)
+);
 const outcome = z.object({
   plan_id: z.string().min(1).max(160),
   expires_at_epoch_ms: z.number().optional(),
@@ -914,7 +918,7 @@ export class RemoteLightingChat
       const presentation = {
         show_lighting_card: tool({
           description:
-            "Show a compact, display-only card in chat when it helps the resident understand a plan or compare options.",
+            "Show a compact lighting summary. For room or light choices, set selectable to true and list up to six distinct display names as items. Tapping sends the selected name as a chat reply and cannot approve a change.",
           strict: false,
           inputSchema: surface,
           execute: async (card) => card,

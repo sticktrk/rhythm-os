@@ -2,6 +2,8 @@ import 'dart:convert';
 
 import 'package:dio/dio.dart';
 
+import '../models/rhythm_assistant.dart';
+
 /// Native, stateless Streamable HTTP transport for a hub-issued agent token.
 class RhythmMcpApi {
   RhythmMcpApi({
@@ -16,6 +18,7 @@ class RhythmMcpApi {
   final Dio _client;
   final String _url, _token;
   var _nextId = 0;
+  bool _supportsResources = false;
   static const _version = '2025-06-18';
 
   Future<Map<String, dynamic>> _send(
@@ -56,6 +59,7 @@ class RhythmMcpApi {
   }
 
   Future<Set<String>> discover() async {
+    _supportsResources = false;
     final init = await _send('initialize', {
       'protocolVersion': _version,
       'capabilities': <String, dynamic>{},
@@ -66,11 +70,36 @@ class RhythmMcpApi {
     }
     await _send('notifications/initialized', {}, notification: true);
     final list = await _send('tools/list', {});
+    final capabilities = init['capabilities'];
+    _supportsResources =
+        capabilities is Map && capabilities['resources'] is Map;
     return (list['tools'] as List)
         .whereType<Map>()
         .map((t) => t['name'])
         .whereType<String>()
         .toSet();
+  }
+
+  /// Read the hub's operation schemas with the same scoped bearer as discovery.
+  /// Older hubs that don't negotiate resources can still use tools normally.
+  Future<RhythmAssistantContract?> readAssistantContract() async {
+    if (!_supportsResources) return null;
+    const uri = 'rhythm://hub/assistant/contract';
+    final result = await _send('resources/read', {'uri': uri});
+    if (result['contents']
+        case [
+          {
+            'uri': uri,
+            'mimeType': 'application/json',
+            'text': final String text
+          }
+        ]) {
+      final data = jsonDecode(text);
+      if (data is Map<String, dynamic>) {
+        return RhythmAssistantContract.fromJson(data);
+      }
+    }
+    throw const FormatException('Invalid assistant contract resource');
   }
 
   Future<Map<String, dynamic>> call(

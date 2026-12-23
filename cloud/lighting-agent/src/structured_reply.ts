@@ -77,6 +77,7 @@ export function replyFormat(options: {
   draft: boolean;
   surfaces: boolean;
   outcomes: boolean;
+  lightChoices?: boolean;
   lookup: boolean;
   targets: { ref: string; tools: string[] }[];
   contract?: Contract;
@@ -162,7 +163,12 @@ export function replyFormat(options: {
     };
   if (options.outcomes)
     properties.outcome = nullable(
-      object({ component: choice(outcomeSettings), target: string }),
+      object({
+        component: choice(outcomeSettings.filter((name) =>
+          name !== "choose_light" || options.lightChoices
+        )),
+        target: string,
+      }),
     );
   if (options.lookup) properties.room_query = nullable(string);
   if (options.surfaces)

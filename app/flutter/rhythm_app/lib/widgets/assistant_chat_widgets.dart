@@ -89,6 +89,32 @@ class RhythmAssistantPage extends StatelessWidget {
   }
 }
 
+/// Anchor a conversation to its latest response, including any controls that
+/// arrive after the text. The far end of a lazy list is only an estimate.
+class AssistantChatList extends StatelessWidget {
+  const AssistantChatList({
+    super.key,
+    required this.controller,
+    required this.hasMessages,
+    required this.children,
+  });
+
+  final ScrollController controller;
+  final bool hasMessages;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) => Align(
+      alignment: Alignment.topCenter,
+      child: ListView(
+        controller: controller,
+        shrinkWrap: true,
+        padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
+        reverse: hasMessages,
+        children: hasMessages ? children.reversed.toList() : children,
+      ));
+}
+
 class AssistantMessageBubble extends StatelessWidget {
   const AssistantMessageBubble(
       {super.key, required this.resident, required this.text});
@@ -313,9 +339,11 @@ class AssistantReviewHeader extends StatelessWidget {
     required this.target,
     required this.title,
     required this.operation,
+    this.whiteKelvin,
     this.arguments = const {},
   });
   final String target, title, operation;
+  final int? whiteKelvin;
   final Map<String, dynamic> arguments;
 
   @override
@@ -330,6 +358,8 @@ class AssistantReviewHeader extends StatelessWidget {
         Color.fromRGBO(red, green, blue, 1),
       'adjust_room_warmth' when kelvin is int =>
         AppColorTemperature.toColor(kelvin),
+      'plan_node_preferences_edit' when whiteKelvin != null =>
+        AppColorTemperature.curveColor(whiteKelvin!),
       _ => null
     };
     final icon = operation.contains('motion')
