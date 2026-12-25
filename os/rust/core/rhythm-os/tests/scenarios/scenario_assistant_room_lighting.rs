@@ -1853,3 +1853,215 @@ async fn an_unreadable_change_history_is_set_aside_without_blocking_changes() {
     storage.clear_factory_reset_state().unwrap();
     assert!(!journal.exists() && !corrupt.exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn voice_preview_survives_queued_ticks_until_replaced_or_ended() {
+    use rhythm_os::{commands, event_loop, state::WorkItem};
+    use std::time::Duration;
+    let (h, spy) = TestHarness::with_spy_controller();
+    let (rooms, devices) = rooms_with_lights(&[("den", "Den"), ("hall", "Hall")]);
+    let h = h.with_discovery(rooms, devices);
+    h.sync();
+    let den = h.resolve("den");
+    let hall = h.resolve("hall");
+    let generation = h.state.lock().unwrap().light_dispatch_generation;
+    let tick = |room: &str| WorkItem::PeriodicNodeTick {
+        command_id: "planned-before-preview".into(),
+        node_id: room.to_owned(),
+        settings_node_id: room.to_owned(),
+        current_hour: 14.0,
+        emit_parent_node_id: None,
+        dispatch_spacing: Duration::ZERO,
+        dispatch_generation: generation,
+    };
+    let queued = tick(&den);
+    let (status, trial) = operation(&h, "preview_room_scene_draft", json!({
+        "room_id":den, "scene":{"id":"dinner","name":"Dinner",
+            "light":{"default_output":{"brightness":43,"color":{"kind":"kelvin","kelvin":2700}}}}
+    })).await;
+    assert_eq!(status, 200, "{trial}");
+    assert_eq!(trial["server_acknowledged"], true);
+    spy.reset();
+    event_loop::process_work_item(&h.state, queued);
+    assert!(
+        spy.turn_on_calls().is_empty(),
+        "queued tick overwrote a live trial"
+    );
+    assert!(spy.turn_off_calls().is_empty());
+    event_loop::process_work_item(&h.state, tick(&hall));
+    assert!(
+        !spy.turn_on_calls().is_empty(),
+        "unrelated room lost its tick"
+    );
+    let (code, next) = operation(
+        &h,
+        "set_room_color",
+        json!({
+            "room_id":den,"red":230,"green":0,"blue":120,"duration_seconds":120
+        }),
+    )
+    .await;
+    assert_eq!(code, 200, "{next}");
+    assert!(!h
+        .state
+        .lock()
+        .unwrap()
+        .light_scene_previews
+        .contains_key(trial["trial_id"].as_str().unwrap()));
+    spy.reset();
+    event_loop::process_work_item(&h.state, tick(&den));
+    assert!(spy.turn_on_calls().is_empty());
+    commands::do_scene_preview_cancel(&h.state, next["trial_id"].as_str().unwrap()).unwrap();
+    assert!(!spy.turn_on_calls().is_empty());
+    assert!(!spy.turn_on_calls().last().unwrap().1.is_direct_color);
+    assert!(h.state.lock().unwrap().light_scene_previews.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn voice_preview_duration_is_bounded_optional_and_owned_by_the_hub() {
+    let (h, spy) = TestHarness::with_spy_controller();
+    let (rooms, devices) = rooms_with_lights(&[("den", "Den")]);
+    let h = h.with_discovery(rooms, devices);
+    h.sync();
+    let den = h.resolve("den");
+    let draft = json!({"room_id":den,"scene":{"id":"cook","name":"Cook",
+        "light":{"default_output":{"brightness":84,"color":{"kind":"kelvin","kelvin":3700}}}}});
+    spy.reset();
+    for value in [
+        json!(0),
+        json!(-1),
+        json!(2.5),
+        json!("60"),
+        json!(86401),
+        json!(null),
+    ] {
+        let mut invalid = draft.clone();
+        invalid["duration_seconds"] = value;
+        assert_eq!(
+            operation(&h, "preview_room_scene_draft", invalid).await.0,
+            400
+        );
+    }
+    assert!(spy.turn_on_calls().is_empty());
+    for (op, mut args, seconds) in [
+        ("preview_room_scene_draft", draft.clone(), None),
+        ("preview_room_scene_draft", draft, Some(3600)),
+        (
+            "set_room_color",
+            json!({"room_id":den,"red":10,"green":20,"blue":180}),
+            Some(45),
+        ),
+        (
+            "try_room_offset",
+            json!({"room_id":den,"offset_minutes":-60}),
+            Some(1800),
+        ),
+    ] {
+        if let Some(seconds) = seconds {
+            args["duration_seconds"] = json!(seconds);
+        }
+        let (status, receipt) = operation(&h, op, args).await;
+        assert_eq!(status, 200, "{receipt}");
+        let app = h.state.lock().unwrap();
+        let preview = &app.light_scene_previews[receipt["trial_id"].as_str().unwrap()];
+        assert_eq!(
+            preview.expires_at_epoch_ms - preview.started_at_epoch_ms,
+            seconds.unwrap_or(60) * 1000
+        );
+        assert_eq!(receipt["expires_at_epoch_ms"], preview.expires_at_epoch_ms);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn voice_preview_reads_timed_cloud_scene_ids_from_older_phones() {
+    let (h, _) = TestHarness::with_spy_controller();
+    let (rooms, devices) = rooms_with_lights(&[("den", "Den")]);
+    let h = h.with_discovery(rooms, devices);
+    h.sync();
+    let den = h.resolve("den");
+    for (scene, explicit, expected) in [
+        ("chat-d00e10ab-1234-8abc-9012-123456789abc", None, 3600),
+        ("chat-d00001ab-1234-8abc-9012-123456789abc", None, 1),
+        ("chat-d15180ab-1234-8abc-9012-123456789abc", None, 86400),
+        ("chat-d00e10ab-1234-8abc-9012-123456789abc", Some(17), 17),
+        // Random v4 plan IDs, unrelated v8 IDs and invalid markers retain the default.
+        ("chat-d00e10ab-1234-4abc-9012-123456789abc", None, 60),
+        ("chat-c00e10ab-1234-8abc-9012-123456789abc", None, 60),
+        ("chat-d00000ab-1234-8abc-9012-123456789abc", None, 60),
+        ("chat-d15181ab-1234-8abc-9012-123456789abc", None, 60),
+        ("chat-d00e10ab-1234-8abc-0012-123456789abc", None, 60),
+        ("d00e10ab-1234-8abc-9012-123456789abc", None, 60),
+    ] {
+        let mut args = json!({"room_id":den, "scene":{"id":scene, "name":"Scene",
+            "light":{"default_output":{"brightness":55,"color":{"kind":"kelvin","kelvin":3000}}}}});
+        if let Some(seconds) = explicit {
+            args["duration_seconds"] = json!(seconds);
+        }
+        let (code, receipt) = operation(&h, "preview_room_scene_draft", args).await;
+        assert_eq!(code, 200, "{receipt}");
+        let app = h.state.lock().unwrap();
+        let preview = &app.light_scene_previews[receipt["trial_id"].as_str().unwrap()];
+        assert_eq!(
+            preview.expires_at_epoch_ms - preview.started_at_epoch_ms,
+            expected * 1000,
+            "{scene}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn voice_preview_deadline_restores_only_the_due_room_between_ticks() {
+    use rhythm_os::server_event::ServerEvent;
+    use std::time::Duration;
+    let (h, spy) = TestHarness::with_spy_controller();
+    let (rooms, devices) = rooms_with_lights(&[("den", "Den"), ("hall", "Hall")]);
+    let h = h.with_discovery(rooms, devices);
+    h.sync();
+    let (tx, mut events) = tokio::sync::broadcast::channel(64);
+    h.state.lock().unwrap().event_tx = Some(tx);
+    let den = h.resolve("den");
+    let hall = h.resolve("hall");
+    let color = |id: &str, seconds: u64| json!({"room_id":id,"red":255,"green":15,"blue":30,"duration_seconds":seconds});
+    let (code, long) = operation(&h, "set_room_color", color(&hall, 3600)).await;
+    assert_eq!(code, 200, "{long}");
+    let (code, short) = operation(&h, "set_room_color", color(&den, 1)).await;
+    assert_eq!(code, 200, "{short}");
+    spy.reset();
+    // The harness runs no periodic thread. The hub timer must restore the
+    // output itself, and the later trial must remain intact.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let ServerEvent::ScenePreviewExpired {
+                trial_id, restored, ..
+            } = events.recv().await.unwrap()
+            {
+                assert_eq!(trial_id, short["trial_id"]);
+                assert!(restored);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(spy.turn_on_calls().len(), 1);
+    assert!(!spy.turn_on_calls()[0].1.is_direct_color);
+    assert!(h
+        .state
+        .lock()
+        .unwrap()
+        .light_scene_previews
+        .contains_key(long["trial_id"].as_str().unwrap()));
+    let (code, off) = operation(
+        &h,
+        "control_room_power",
+        json!({"room_id":hall,"power":"off"}),
+    )
+    .await;
+    assert_eq!(code, 200, "{off}");
+    assert!(h.state.lock().unwrap().light_scene_previews.is_empty());
+    assert!(rhythm_os::commands::do_scene_preview_cancel(
+        &h.state,
+        long["trial_id"].as_str().unwrap()
+    )
+    .is_err());
+}

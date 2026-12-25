@@ -273,6 +273,12 @@ pub fn operations() -> Vec<LightAssistantOperationDto> {
             required.push(key);
             props[key] = schema;
         }
+        if matches!(
+            id,
+            "preview_room_scene_draft" | "set_room_color" | "try_room_offset"
+        ) {
+            props["duration_seconds"] = int_schema(1, commands::MAX_ASSISTANT_PREVIEW_SECONDS);
+        }
         ops.push(operation(
             id,
             description,
@@ -319,7 +325,7 @@ pub fn operations() -> Vec<LightAssistantOperationDto> {
     );
     room_op(
         "set_room_color",
-        "Show a temporary RGB color at the room's current brightness. The preview can turn lights on. Undo using the returned trial ID.",
+        "Show an RGB color at the room's current brightness for duration_seconds (default 60). The preview can turn lights on. Undo using the returned trial ID.",
         TemporaryLightOutput,
         vec![("red",int_schema(0,255)),("green",int_schema(0,255)),("blue",int_schema(0,255))],
     );
@@ -331,7 +337,7 @@ pub fn operations() -> Vec<LightAssistantOperationDto> {
     );
     room_op(
         "try_room_offset",
-        "Show a live time-shifted look on the room's managed lights for one minute. Use -60 for one hour earlier. Undo with the trial ID, or review Absorb to change the shared profile.",
+        "Show a time-shifted look for duration_seconds (default 60). Use offset_minutes of -60 for one hour earlier. Undo with the trial ID, or review Absorb to change the shared profile.",
         TemporaryLightOutput,
         vec![("offset_minutes",number_schema(-720.,720.))],
     );
@@ -355,7 +361,7 @@ pub fn operations() -> Vec<LightAssistantOperationDto> {
     );
     room_op(
         "preview_room_scene_draft",
-        "Audition an unsaved Rhythm scene in one room. Undo the trial or review a scene preview commit to keep it.",
+        "Audition an unsaved Rhythm scene in one room for duration_seconds (default 60). Undo the trial or review a scene preview commit to keep it.",
         TemporaryLightOutput,
         vec![("scene",json!({"type":"object","required":["id","name","light"]}))],
     );
@@ -1556,6 +1562,24 @@ fn apply(state: &SharedState, id: &str, args: &Value) -> Result<Value> {
     )
 }
 
+// Older phones forward only the palette and "chat-<plan UUID>". The Worker
+// uses a custom UUIDv8 for timed drafts. Its first six hex digits are dSSSSS
+// (S = duration in seconds). This is a bounded hint, never authorization.
+fn cloud_draft_seconds(scene_id: &str) -> Option<u64> {
+    let raw = scene_id.strip_prefix("chat-")?;
+    if raw.len() != 36 || !raw.starts_with('d') {
+        return None;
+    }
+    let uuid = uuid::Uuid::try_parse(raw).ok()?;
+    if uuid.get_version_num() != 8 || uuid.get_variant() != uuid::Variant::RFC4122 {
+        return None;
+    }
+    let seconds = u64::from_str_radix(raw.get(1..6)?, 16).ok()?;
+    (1..=commands::MAX_ASSISTANT_PREVIEW_SECONDS as u64)
+        .contains(&seconds)
+        .then_some(seconds)
+}
+
 fn preview_light_output(
     state: &SharedState,
     id: &str,
@@ -1580,6 +1604,25 @@ fn preview_light_output(
             ));
         }
     }
+    let duration_ms = match args.get("duration_seconds") {
+        Some(_) => {
+            int(
+                args,
+                "duration_seconds",
+                1,
+                i64::from(commands::MAX_ASSISTANT_PREVIEW_SECONDS),
+            )? as u64
+                * 1000
+        }
+        None if id == "preview_room_scene_draft" => {
+            args["scene"]["id"]
+                .as_str()
+                .and_then(cloud_draft_seconds)
+                .unwrap_or(60)
+                * 1000
+        }
+        None => 60_000,
+    };
     if matches!(id, "preview_room_scene_draft" | "audition_light") {
         let scene: crate::scenes::SceneDefinition =
             serde_json::from_value(args["scene"].clone())
@@ -1587,13 +1630,13 @@ fn preview_light_output(
         if scene.light.is_none() || crate::scenes::is_native_scene_id(&scene.id) {
             return Err(invalid("Select an editable light scene."));
         }
-        return commands::do_light_target_draft_preview(
+        return commands::do_assistant_draft_preview(
             state,
             SceneDraftPreviewRequest {
                 target_id: room.id.clone(),
                 scene,
                 transition_ms: None,
-                duration_ms: Some(60_000),
+                duration_ms: Some(duration_ms),
             },
             id == "audition_light",
         )
@@ -1660,7 +1703,7 @@ fn preview_light_output(
     let request = SceneDraftPreviewRequest {
         target_id: room.id.clone(),
         transition_ms: None,
-        duration_ms: Some(60_000),
+        duration_ms: Some(duration_ms),
         scene: crate::scenes::SceneDefinition {
             id: format!("trial-{}", uuid::Uuid::new_v4()),
             name: "Room light trial".into(),
@@ -1682,7 +1725,7 @@ fn preview_light_output(
             }),
         },
     };
-    commands::do_scene_draft_preview(state, request).map_err(dispatch_error)
+    commands::do_assistant_draft_preview(state, request, false).map_err(dispatch_error)
 }
 
 fn run(state: &SharedState, id: &str, args: &Value) -> Result<Value> {
@@ -1982,6 +2025,15 @@ fn run(state: &SharedState, id: &str, args: &Value) -> Result<Value> {
     let since = current_epoch_ms();
     let mut trial = None;
     let mut unresolved = Vec::new();
+    // Remember only the room trial this command could supersede. Never
+    // discard a replacement that started while the hub was doing I/O.
+    let previous = lock(state)?
+        .light_scene_previews
+        .values()
+        .find(|p| {
+            p.target_node_id == room_id && !p.interrupted && p.restore_failed_at_epoch_ms.is_none()
+        })
+        .map(|p| p.id.clone());
     match id {
         "control_room_power" | "step_room_curve" | "return_room_to_schedule" => {
             let action = match id {
@@ -2066,6 +2118,16 @@ fn run(state: &SharedState, id: &str, args: &Value) -> Result<Value> {
             unresolved = response.unresolved_node_ids;
         }
         _ => return Err(invalid("Unknown lighting operation.")),
+    }
+    if trial.is_none() {
+        if let Some(token) = previous {
+            let mut app = lock(state)?;
+            if app.light_scene_previews.contains_key(&token) {
+                commands::update_trial_recovery_locked(&app, std::slice::from_ref(&token), None)
+                    .map_err(|_| uncertain())?;
+                app.light_scene_previews.remove(&token);
+            }
+        }
     }
     let updated = room_state(state, &room_id).map_err(|_| uncertain())?;
     let mut response = describe(state, &updated, Some(since))?;

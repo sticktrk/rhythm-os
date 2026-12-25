@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { infer, turnSchema, validateSteps, type Turn } from "../src/planner.ts";
+import { infer, replayLegacyInstructions, turnSchema, validateSteps, type Turn } from "../src/planner.ts";
 import { expandSurface, proposeSchema } from "../src/surface.ts";
 
 const room = "r_" + "1".repeat(24),
@@ -867,4 +867,270 @@ test("the gateway receives photo payloads and correlates each call of a read fol
       : { text: "Fixture advice", steps: [] })(input, init);
   }, undefined, trace);
   assert.equal(calls, 2);
+});
+
+test("one explicit home adjustment covers all eligible rooms, never a model subset", async () => {
+  const op = "control_room_power";
+  const rooms = Array.from({ length: 17 }, (_, i) => ({
+    ref: "r_" + i.toString(16).padStart(24, "0"),
+    included: i !== 0,
+    tools: i === 0 ? [] : [op],
+  }));
+  const home = turnSchema.parse({
+    turn: crypto.randomUUID(),
+    messages: [{ role: "user", text: "Turn the lights off everywhere except the hall" }],
+    whole_home_adjustments: true,
+    targets: rooms,
+  });
+  const action = step("all_eligible_rooms", op, { power: "off" });
+  const decision = await plan(modelReply({ text: "", steps: [action] }, (body) => {
+    assert.match(String(body.input[0].content), /all_eligible_rooms/);
+    const { schema } = (body as any).text.format;
+    assert.deepEqual(schema.properties.steps.items.properties.target.enum, ["all_eligible_rooms"]);
+  }), home);
+  assert.deepEqual(decision.steps, rooms.slice(1).map(({ ref }) =>
+    step(ref, op, { power: "off" })));
+  assert.throws(() => validateSteps(decision.steps.slice(0, 8), home));
+  assert.throws(() => validateSteps([action, action], home));
+  assert.throws(() => validateSteps([{ ...action, arguments: { power: "toggle" } }], home));
+  assert.throws(() => validateSteps([{ ...action, operation: "plan_home_scene_edit" }], home));
+  const legacy = { ...home, whole_home_adjustments: undefined };
+  assert.throws(() => validateSteps([action], legacy));
+  assert.deepEqual(validateSteps(decision.steps, legacy), decision.steps);
+  const individual = await plan(modelReply({ text: "", steps: decision.steps }, (body) => {
+    const { schema } = (body as any).text.format;
+    assert.ok(schema.properties.steps.maxItems >= 16);
+  }), legacy);
+  assert.deepEqual(individual.steps, decision.steps);
+});
+
+test("room lookup can also select the home without authorizing a write", async () => {
+  const query = turnSchema.parse({
+    turn: crypto.randomUUID(),
+    messages: [{ role: "user", text: "Switch everything off" }],
+    whole_home_adjustments: true,
+    room_lookup: true,
+    targets: [{ ref: room, included: false, tools: [] }],
+  });
+  const choice = { text: "", steps: [], select_home: true };
+  const singleRoom = { ...query, whole_home_adjustments: undefined, targets: [] };
+  const clarify = { text: "Which room should I start with?", steps: [], room_query: "" };
+  assert.deepEqual(await plan(modelReply(clarify, (body) => {
+    assert.match(String(body.input[0].content), /other rooms are hidden during lookup/i);
+    assert.equal((body as any).text.format.schema.properties.select_home, undefined);
+  }), singleRoom), clarify);
+  assert.deepEqual(await plan(modelReply(choice, (body) => {
+    assert.match(String(body.input[0].content), /select_home/);
+    assert.doesNotMatch(String(body.input[0].content), /other rooms are hidden during lookup/i);
+    const { properties } = (body as any).text.format.schema;
+    assert.ok(properties.select_home && properties.room_query);
+    assert.equal(properties.steps.maxItems, 0);
+  }), query), choice);
+  await assert.rejects(plan(modelReply({ ...choice, room_query: "Kitchen" }), query),
+    /invalid_home_lookup/);
+  await assert.rejects(plan(modelReply(choice), { ...query, whole_home_adjustments: undefined }),
+    /invalid_home_lookup/);
+  await assert.rejects(plan(modelReply(choice), { ...query, room_lookup: false }),
+    /invalid_home_lookup/);
+});
+
+test("voice lookup resolves location before the phone supplies any lighting controls", async () => {
+  const op = "plan_installation_modes";
+  const query = turnSchema.parse({
+    ...turn, selected: null, voice_request: true, whole_home_adjustments: true, room_lookup: true,
+    messages: [{ role: "user", text: "Set the lights to sunset for" }],
+    targets: [
+      { ref: "h_" + "6".repeat(24), included: true, tools: [op] },
+      { ref: room, included: false, tools: [] },
+    ],
+    contract: {
+      operations: [{
+        id: op, description: "Review installation modes", guidance_topics: [],
+        input_schema: { type: "object", properties: {}, additionalProperties: false },
+      }],
+      guidance_topics: [],
+    },
+  });
+  const choice = { text: "", steps: [], select_home: true };
+  assert.deepEqual(await plan(modelReply(choice, (body) => {
+    const instructions = String(body.input[0].content);
+    assert.match(instructions, /resolve location only/i);
+    assert.match(instructions, /missing duration/i);
+    assert.doesNotMatch(instructions, /Tool definitions|Selected hub plans|targets|return the action now/);
+    assert.equal(body.input[1].content, query.messages[0].text);
+    const { metadata, text } = body as any;
+    assert.equal(text.format.schema.properties.unsupported, undefined);
+    assert.equal(text.format.schema.properties.steps.maxItems, 0);
+    assert.ok(text.format.schema.properties.missing_setting);
+    for (const old of [instructions, "Old instructions. Tool definitions: {}"]) {
+      assert.equal(replayLegacyInstructions(old, metadata.rhythm_prompt), instructions);
+    }
+  }), query), choice);
+  const incomplete = { text: "", steps: [], missing_setting: true, select_home: false, room_query: null };
+  const retry = await plan(modelReply(incomplete), {
+    ...query, messages: [{ role: "user", text: "Set the lights to" }],
+  });
+  assert.equal(retry.steps.length, 0);
+  assert.equal(retry.select_home, undefined);
+  assert.equal(retry.room_query, undefined);
+  assert.match(retry.text, /setting first/i);
+  for (const conflict of [{ select_home: true }, { room_query: "kitchen" },
+    { steps: [step(room, "control_room_power", { power: "on" })] }]) {
+    await assert.rejects(plan(modelReply({ ...incomplete, ...conflict }), query));
+  }
+});
+
+test("a home with more rooms than the usual context stays intact", () => {
+  const targets = Array.from({ length: 65 }, (_, i) => ({
+    ref: "r_" + i.toString(16).padStart(24, "0"),
+    included: true, tools: ["control_room_power"],
+  }));
+  const request = turnSchema.parse({ ...turn, targets, whole_home_adjustments: true });
+  const group = step("all_eligible_rooms", "control_room_power", { power: "off" });
+  assert.equal(validateSteps([group], request).length, targets.length);
+});
+
+test("voice themes create a temporary palette across eligible rooms without a saved scene", async () => {
+  const op = "preview_room_scene_draft";
+  const targets = Array.from({ length: 17 }, (_, i) => ({
+    ref: "r_" + i.toString(16).padStart(24, "0"),
+    included: i !== 2,
+    tools: i === 2 ? [] : [op],
+  }));
+  const theme = turnSchema.parse({
+    turn: crypto.randomUUID(), voice_request: true, whole_home_adjustments: true,
+    messages: [{ role: "user", text: "Give the house an autumn glow" }],
+    targets,
+  });
+  const args = {
+    color_1: "#EE6622", color_2: "#FFCC77", color_3: "#B21824", color_4: null,
+    brightness_percent: 55,
+  };
+  const request = { operation: op, target: "all_eligible_rooms", arguments: args };
+  const result = await plan(modelReply({ text: "A warm autumn palette.", steps: [request] }, (body) => {
+    const instructions = String(body.input[0].content);
+    assert.match(instructions, /Do not pose a follow-up question/);
+    assert.doesNotMatch(instructions, /A proposal is reviewed on the phone/);
+    const shape = (body as any).text.format.schema.properties.steps.items.properties;
+    assert.deepEqual(shape.target.enum, ["all_eligible_rooms"]);
+    assert.deepEqual(shape.arguments.required, [...Object.keys(args), "duration_seconds"]);
+  }), theme);
+  assert.equal(result.steps.length, 16);
+  assert.deepEqual(result.steps.map(s => s.target), targets.filter(t => t.included).map(t => t.ref));
+  for (const [i,s] of result.steps.entries()) {
+    assert.equal(s.operation, op);
+    const colors = [args.color_1, args.color_2, args.color_3];
+    assert.deepEqual(s.arguments, {
+      color_1: colors[i % 3], color_2: colors[(i + 1) % 3], color_3: colors[(i + 2) % 3],
+      brightness_percent: 55,
+      duration_seconds: 1800,
+    });
+  }
+  for (const invalid of [
+    { color_1: "not a color" }, { brightness_percent: 0 }, { color_2: args.color_1 },
+    { scene: { id: "saved" } }, { room_id: "another" },
+  ]) {
+    assert.throws(() => validateSteps([{...request, arguments:{...args,...invalid}}], theme));
+  }
+  assert.throws(() => validateSteps([request], {...theme, voice_request: undefined}));
+});
+
+test("timed looks preserve the chosen duration across rooms and rotating palettes", async () => {
+  const op = "preview_room_scene_draft";
+  const query = turnSchema.parse({
+    ...turn, voice_request: true, whole_home_adjustments: true, timed_previews: true,
+    targets: [room, "r_" + "2".repeat(24)].map((ref) => ({ ref, included: true, tools: [op] })),
+  });
+  for (const [request, seconds] of [
+    ["Give me a quick disco scene", 120],
+    ["Light the house for cooking dinner", 3600],
+    ["Make it Christmas for 17 minutes", 1020],
+  ] as const) {
+    const proposal = step("all_eligible_rooms", op, { ...palette, duration_seconds: seconds });
+    const provider = modelReply({ text: "Temporary lighting.", steps: [proposal] }, (body) => {
+      const instructions = String(body.input[0].content);
+      assert.match(instructions, /Honor an explicit duration/);
+      assert.match(instructions, /novelty.*cooking.*30 minutes/);
+      assert.doesNotMatch(instructions, /One-minute unsaved/);
+      const args = (body as any).text.format.schema.properties.steps.items.properties.arguments;
+      assert.ok(args.required.includes("duration_seconds"));
+      assert.deepEqual(args.properties.duration_seconds, { type: "integer", minimum: 1, maximum: 86400 });
+    });
+    const result = await plan(provider, { ...query, messages: [{ role: "user", text: request }] });
+    assert.deepEqual(result.steps.map(s => s.arguments.duration_seconds), [seconds, seconds]);
+    assert.notEqual(result.steps[0].arguments.color_1, result.steps[1].arguments.color_1);
+  }
+});
+
+test("only compatible voice previews accept a bounded timer", () => {
+  const tools = ["set_room_color", "try_room_offset", "preview_room_scene_draft", "control_room_power"];
+  const query = turnSchema.parse({
+    ...turn, voice_request: true, timed_previews: true, targets: [{ ref: room, included: true, tools }],
+  });
+  for (const proposal of [
+    step(room, "set_room_color", { red: 10, green: 50, blue: 250 }),
+    step(room, "try_room_offset", { offset_minutes: -60 }),
+    step(room, "preview_room_scene_draft", palette),
+  ]) {
+    const timed = (duration_seconds: unknown) =>
+      [{ ...proposal, arguments: { ...proposal.arguments, duration_seconds } }];
+    assert.equal(validateSteps([proposal], query)[0].arguments.duration_seconds, 1800);
+    for (const seconds of [1, 45, 86400]) {
+      assert.equal(validateSteps(timed(seconds), query)[0].arguments.duration_seconds, seconds);
+    }
+    for (const invalid of [0, -1, 90000, 0.3, "60", null]) {
+      assert.throws(() => validateSteps(timed(invalid), query), /invalid_preview_duration/);
+    }
+    const oldHub = { ...query, timed_previews: false };
+    assert.throws(() => validateSteps(timed(90), oldHub));
+    assert.ok(!("duration_seconds" in validateSteps([proposal], oldHub)[0].arguments));
+    const olderPhone = { ...query, timed_previews: undefined };
+    if (proposal.operation === "preview_room_scene_draft") {
+      assert.equal(validateSteps(timed(90), olderPhone)[0].arguments.duration_seconds, 90);
+      assert.throws(() => validateSteps(timed(86401), olderPhone));
+    } else {
+      assert.throws(() => validateSteps(timed(90), olderPhone));
+    }
+  }
+  assert.throws(() => validateSteps([step(room, "control_room_power", { power: "on", duration_seconds: 60 })], query));
+  assert.equal(turnSchema.safeParse({ ...query, voice_request: undefined }).success, false);
+});
+
+test("a sole room can choose a scene duration during lookup", async () => {
+  const op = "preview_room_scene_draft";
+  const request = turnSchema.parse({
+    ...turn, selected: room, sole_room: true, room_lookup: true,
+    voice_request: true, timed_previews: true,
+    targets: [{ ref: room, included: true, tools: [op] }],
+  });
+  const result = await plan(modelReply({
+    text: "A quick effect.", room_query: null,
+    steps: [step(room, op, { ...palette, duration_seconds: 45 })],
+  }, (body) => {
+    assert.match(String(body.input[0].content), /duration_seconds/);
+    assert.ok((body as any).text.format.schema.properties.steps.items.properties.arguments.required.includes("duration_seconds"));
+  }), request);
+  assert.equal(result.steps[0].arguments.duration_seconds, 45);
+});
+
+test("a known older hub keeps one-minute scenes and earlier phones time only drafts", async () => {
+  const op = "preview_room_scene_draft";
+  for (const timed_previews of [false, undefined]) {
+    const request = turnSchema.parse({
+      ...turn, voice_request: true, timed_previews,
+      targets: [{ ref: room, included: true, tools: [op, "set_room_color", "try_room_offset"] }],
+    });
+    const requested = timed_previews === false ? palette : { ...palette, duration_seconds: 3600 };
+    const result = await plan(modelReply({
+      text: "Cooking lights.", steps: [step(room, op, requested)],
+    }, (body) => {
+      const variants = (body as any).text.format.schema.properties.steps.items.anyOf;
+      for (const variant of variants) {
+        const { operation, arguments: args } = variant.properties;
+        assert.equal(args.required.includes("duration_seconds"),
+          timed_previews === undefined && operation.enum.includes(op));
+      }
+    }), request);
+    assert.equal(result.steps[0].arguments.duration_seconds, timed_previews === false ? undefined : 3600);
+  }
 });

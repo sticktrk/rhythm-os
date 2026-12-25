@@ -223,6 +223,24 @@ pub(crate) fn routed_dispatch_nodes_from_state(
     }
 }
 
+/// Check the live owner again after pacing, under the scene arbitration read
+/// lock. A preview can start after the cycle selected this room or device.
+pub(crate) fn periodic_output_held(
+    state: &AppState,
+    runtime: &dyn RuntimeHandle,
+    node: &str,
+    settings: &str,
+    room: &str,
+) -> bool {
+    let now = crate::state::current_epoch_ms();
+    [node, settings, room]
+        .into_iter()
+        .chain(state.topology.device_parent_room_id(node))
+        .any(|id| state.scene_preview_blocks_node(id, now))
+        || crate::commands::active_whole_home_scene_owner(state, runtime, settings).is_some()
+        || crate::commands::active_whole_home_scene_owner(state, runtime, room).is_some()
+}
+
 pub(crate) fn periodic_dispatch_nodes_from_state(
     state: &AppState,
     room_snapshots: &[rhythm_core::NodeSnapshot],
@@ -1099,19 +1117,14 @@ fn run_periodic_cycle<F: Fn()>(state: SharedState, on_tick: Option<&F>) -> Durat
                 let Ok(guard) = arbitration.read() else {
                     return update_interval;
                 };
-                let scene_held = state.lock().ok().is_some_and(|s| {
-                    crate::commands::active_whole_home_scene_owner(
+                let scene_held = state.lock().map_or(true, |s| {
+                    periodic_output_held(
                         &s,
                         runtime.as_ref(),
+                        &node.node_id,
                         &node.settings_node_id,
+                        &node.emit_node_id,
                     )
-                    .is_some()
-                        || crate::commands::active_whole_home_scene_owner(
-                            &s,
-                            runtime.as_ref(),
-                            &node.emit_node_id,
-                        )
-                        .is_some()
                 });
                 if scene_held || !light_dispatch_generation_current(&state, dispatch_generation) {
                     continue;

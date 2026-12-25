@@ -4,7 +4,7 @@ import 'dart:convert';
 import 'package:app_links/app_links.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:crypto/crypto.dart' as crypto;
-import 'package:flutter/foundation.dart' show debugPrint, kDebugMode, kIsWeb;
+import 'package:flutter/foundation.dart' show debugPrint, kDebugMode, kIsWeb, defaultTargetPlatform, TargetPlatform;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -19,6 +19,7 @@ import 'api/hybrid_client.dart';
 import 'onboarding/screens/account_gate_screen.dart';
 import 'onboarding/screens/password_recovery_screen.dart';
 import 'services/auth_service.dart';
+import 'services/voice_assistant_channel.dart';
 import 'services/push_registration_service.dart';
 import 'services/apple_health_service.dart';
 import 'services/apple_health_sync_binding.dart';
@@ -45,6 +46,12 @@ import 'config/feature_flags.dart';
 import 'config/platform_capabilities.dart';
 import 'config/supabase_config.dart';
 import 'widgets/hub_connection_loading_screen.dart';
+
+@pragma('vm:entry-point')
+Future<void> askRhythmMain() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await VoiceAssistantChannel.listen(cold: true);
+}
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -161,6 +168,9 @@ Future<RhythmStartupResult> initializeRhythmApp(
   // No cached direct device transport may start before the selected home loads.
   DirectHubAccess.select(scope: 'startup', allowed: false);
 
+  final voiceHost = !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
+  if (voiceHost) await VoiceAssistantChannel.waitForBackgroundEngine();
+
   // Initialize SettingsService BEFORE Backend (for onboardingComplete check)
   // This also performs one-time migration from SharedPreferences to Hive
   final performance = AppStartupPerformance.instance;
@@ -251,6 +261,7 @@ Future<RhythmStartupResult> initializeRhythmApp(
     }
   }
 
+  if (voiceHost) unawaited(VoiceAssistantChannel.listen(cold: false));
   return RhythmStartupResult(
     client: client,
     initError: initError,

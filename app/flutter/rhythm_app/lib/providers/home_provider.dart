@@ -20,7 +20,7 @@ typedef ResolvedLocation = ({
   String source, // 'home', 'hue', 'ha', 'default'
 });
 
-Hub? _preferredServerHub(Iterable<Hub> hubs) {
+Hub? preferredServerHub(Iterable<Hub> hubs) {
   final serverHubs = hubs.where((hub) => hub.type == HubType.server).toList();
   if (serverHubs.isEmpty) return null;
 
@@ -36,7 +36,7 @@ Hub? _preferredServerHub(Iterable<Hub> hubs) {
 
 @visibleForTesting
 Hub? preferredServerHubForTesting(Iterable<Hub> hubs) =>
-    _preferredServerHub(hubs);
+    preferredServerHub(hubs);
 
 @visibleForTesting
 List<Hub> activateServerHubSnapshotForTesting({
@@ -330,7 +330,7 @@ class HomeProvider extends ChangeNotifier {
   Home? get currentHome => _currentHome;
   List<Hub> get currentHomeHubs => _currentHomeHubs;
   List<Hub> get currentHomeServerHubs => getHubsByType(HubType.server);
-  Hub? get activeServerHub => _preferredServerHub(currentHomeHubs);
+  Hub? get activeServerHub => preferredServerHub(currentHomeHubs);
   List<AccountHomeServerHubs> get homeServerHubSnapshots {
     if (_isLoading) return const [];
 
@@ -783,7 +783,7 @@ class HomeProvider extends ChangeNotifier {
       _setCurrentHome(_repository.getHome(snapshot.home.id));
       notifyListeners();
 
-      final selectedHub = _preferredServerHub(
+      final selectedHub = preferredServerHub(
         _repository.getHubsForHome(snapshot.home.id),
       );
       if (selectedHub == null) return null;
