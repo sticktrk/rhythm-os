@@ -79,6 +79,24 @@ class LightingProposal {
   }
 }
 
+/// Only fresh observations from managed lights count as device readback.
+/// Acknowledging a hub command alone doesn't establish physical output.
+({int fresh, int total, String outcome}) lightingEvidence(CustomerAction result) {
+  final lights = (result['light_readback'] as List? ?? [])
+      .whereType<Map>()
+      .where((l) => l['control_scope'] != 'outside_ha_selection')
+      .toList();
+  final fresh = lights.where((l) => l['verification'] == 'fresh_device_readback' &&
+      l['observed'] is Map).length;
+  return (
+    fresh: fresh,
+    total: lights.length,
+    outcome: lights.isNotEmpty && fresh == lights.length
+        ? 'observed'
+        : 'acknowledged'
+  );
+}
+
 class LightingChatHub {
   LightingChatHub(this.rooms, this.tools, this.call, this.close,
       {this.contract, this.canUndo = false, this.catalog = const {}, this.nodes = const []});
@@ -304,7 +322,7 @@ class LightingChatConnection {
 
   Future<LightingChatHub> open({bool reconnect = false}) async {
     _check();
-    final owned = await _openOwner();
+    final owned = await openVerifiedOwner();
     if (owned != null) return owned;
     final stored = await _storage.read(key: _key);
     _check();
@@ -322,12 +340,11 @@ class LightingChatConnection {
     }
   }
 
-  /// The resident applies each reviewed change with a tap, so a phone the hub
-  /// verifies as its owner calls the typed operation route with that owner
-  /// token. Plans stay bound to it and apply without a second approval.
-  /// Returns null when the hub does not confirm an owner or predates the
-  /// operation route; the revocable agent credential remains the fallback.
-  Future<LightingChatHub?> _openOwner() async {
+  /// Plans stay bound to this owner credential. Chat requires a reviewed tap
+  /// for saved changes. Voice uses this route only for reads and temporary
+  /// adjustments and cannot issue a new credential on failure.
+  Future<LightingChatHub?> openVerifiedOwner() async {
+    _check();
     final token = ownerToken?.trim();
     if (token == null || token.isEmpty) return null;
     try {

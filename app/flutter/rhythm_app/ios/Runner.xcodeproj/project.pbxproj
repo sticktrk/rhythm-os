@@ -21,6 +21,7 @@
 		F01EC61A7EB1FE6258E9855E /* Pods_Runner.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 9AA4F4C2AAE0936733C33362 /* Pods_Runner.framework */; };
 		E10000000000000000000003 /* PhoneMatterRequestContext.swift in Sources */ = {isa = PBXBuildFile; fileRef = E10000000000000000000016 /* PhoneMatterRequestContext.swift */; };
 		E10000000000000000000004 /* PhoneMatterRequestContext.swift in Sources */ = {isa = PBXBuildFile; fileRef = E10000000000000000000016 /* PhoneMatterRequestContext.swift */; };
+		A21000000000000000000003 /* AskRhythmIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = A21000000000000000000001 /* AskRhythmIntent.swift */; };
 		A11000000000000000000003 /* AppleHealthBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11000000000000000000001 /* AppleHealthBridge.swift */; };
 		A11000000000000000000004 /* AppleHealthInterval.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11000000000000000000002 /* AppleHealthInterval.swift */; };
 		78A318202AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage in Frameworks */ = {isa = PBXBuildFile; productRef = 78A3181F2AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage */; };
@@ -98,6 +99,7 @@
 		B5FE0DAD816A916BEB7EEA7E /* Pods-Runner.release.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-Runner.release.xcconfig"; path = "Target Support Files/Pods-Runner/Pods-Runner.release.xcconfig"; sourceTree = "<group>"; };
 		E10000000000000000000015 /* Extension.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Extension.xcconfig; sourceTree = "<group>"; };
 		E10000000000000000000016 /* PhoneMatterRequestContext.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneMatterRequestContext.swift; sourceTree = "<group>"; };
+		A21000000000000000000001 /* AskRhythmIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AskRhythmIntent.swift; sourceTree = "<group>"; };
 		A11000000000000000000001 /* AppleHealthBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleHealthBridge.swift; sourceTree = "<group>"; };
 		A11000000000000000000002 /* AppleHealthInterval.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleHealthInterval.swift; sourceTree = "<group>"; };
 		78E0A7A72DC9AD7400C4905E /* FlutterGeneratedPluginSwiftPackage */ = {isa = PBXFileReference; lastKnownFileType = wrapper; name = FlutterGeneratedPluginSwiftPackage; path = Flutter/ephemeral/Packages/FlutterGeneratedPluginSwiftPackage; sourceTree = "<group>"; };
@@ -197,6 +199,7 @@
 				97C147021CF9000F007C117D /* Info.plist */,
 				1498D2321E8E86230040F4C2 /* GeneratedPluginRegistrant.h */,
 				1498D2331E8E89220040F4C2 /* GeneratedPluginRegistrant.m */,
+				A21000000000000000000001 /* AskRhythmIntent.swift */,
 				A11000000000000000000001 /* AppleHealthBridge.swift */,
 				A11000000000000000000002 /* AppleHealthInterval.swift */,
 				74858FAE1ED2DC5600515810 /* AppDelegate.swift */,
@@ -501,6 +504,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A21000000000000000000003 /* AskRhythmIntent.swift in Sources */,
 				A11000000000000000000003 /* AppleHealthBridge.swift in Sources */,
 				A11000000000000000000004 /* AppleHealthInterval.swift in Sources */,
 				74858FAF1ED2DC5600515810 /* AppDelegate.swift in Sources */,

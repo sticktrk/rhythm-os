@@ -19,6 +19,9 @@ import UserNotifications
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    if let voice = engineBridge.pluginRegistry.registrar(forPlugin: "AskRhythm") {
+      AskRhythmBridge.shared.attach(voice.messenger())
+    }
     if let pushRegistrar = engineBridge.pluginRegistry.registrar(forPlugin: "AssistantPush") {
       pushBridge.register(messenger: pushRegistrar.messenger())
     }

@@ -12,6 +12,7 @@ import 'package:rhythm_app/services/customer_assistant_service.dart';
 import 'package:rhythm_app/services/home_agent_catalog.dart';
 import 'package:rhythm_app/services/home_agent_client.dart';
 import 'package:rhythm_app/services/lighting_chat_service.dart';
+import 'package:rhythm_app/services/siri_request_log.dart';
 import 'package:rhythm_app/widgets/assistant_chat_widgets.dart';
 import 'package:rhythm_sdk/rhythm_sdk.dart';
 
@@ -147,6 +148,48 @@ void main() {
     await t.tap(find.text(label));
     await t.pumpAndSettle();
   }
+
+  testWidgets('the iOS Siri log clears on back and never joins the conversation',
+      (t) async {
+    await open(t);
+    await t.tap(find.byTooltip('More options'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Siri request log'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Start logging'));
+    SiriRequestLog.received('Set the lights to', roomSelection: false)!
+        .finish('answered');
+    await t.pumpAndSettle();
+    expect(find.text('"Set the lights to"'), findsOneWidget);
+    await t.tap(find.byIcon(Icons.chevron_left_rounded));
+    await t.pumpAndSettle();
+    expect(find.text('AI Assistant'), findsOneWidget);
+    expect(find.textContaining('Set the lights to'), findsNothing);
+    expect(SiriRequestLog.received('after', roomSelection: false), isNull);
+    expect(client.calls.where((call) => call.$1 == 'turn'), isEmpty);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  testWidgets('resuming chat surfaces an external review without claiming it', (t) async {
+    await open(t);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    client.plan = {
+      'id': '1b9af27c-a109-4e92-94ed-bd6a7c6cc6b5',
+      'expires': DateTime.now().add(const Duration(minutes: 5)).millisecondsSinceEpoch,
+      'steps': [
+        {
+          'target': client.reference('r', 'a'),
+          'operation': 'adjust_room_brightness',
+          'arguments': {'delta_percent': 5},
+          'status': 'review'
+        }
+      ]
+    };
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pumpAndSettle();
+    expect(find.text('Apply reviewed steps'), findsOneWidget);
+    expect(client.calls.where((c) => c.$1 == 'claim'), isEmpty);
+    expect(calls.every((c) => c.$1 == 'explain_room_output'), isTrue);
+  });
 
   testWidgets(
       'the app opens the home agent and sends the first turn through it',

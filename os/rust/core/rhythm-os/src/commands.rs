@@ -7912,7 +7912,7 @@ fn record_scene_preview_session(
     scene_id: &str,
     target_id: &str,
     affected: &[String],
-    duration_ms: Option<u64>,
+    duration_ms: u64,
     draft_scene: Option<SceneDefinition>,
     individual: bool,
     transaction: &std::sync::MutexGuard<'_, ()>,
@@ -7987,9 +7987,6 @@ fn record_scene_preview_session(
         }
     }
     let now = current_epoch_ms();
-    let duration_ms = duration_ms
-        .unwrap_or(DEFAULT_LIGHT_SCENE_PREVIEW_MS)
-        .clamp(1_000, 10 * 60_000);
     let mut s = state.lock().map_err(|_| anyhow::anyhow!("lock"))?;
     let previous_mood_scene_id = s
         .hub_runtime()
@@ -8021,8 +8018,61 @@ fn record_scene_preview_session(
     }
     s.light_scene_previews
         .insert(preview_id.to_owned(), session);
+    arm_scene_preview_timer(state, &mut s);
     Ok(())
 }
+
+fn next_preview_deadline(s: &AppState) -> Option<(String, u64)> {
+    s.light_scene_previews
+        .values()
+        .filter(|p| !p.interrupted && p.restore_failed_at_epoch_ms.is_none())
+        .min_by_key(|p| p.expires_at_epoch_ms)
+        .map(|p| (p.id.clone(), p.expires_at_epoch_ms))
+}
+
+// A whole home may start many previews in one request. Keep one sleeping
+// task per hub, and do device I/O on the blocking pool. Expiry rechecks the
+// session ID under the lifecycle lock, so undo, replacement and the periodic
+// fallback can race this wakeup without restoring a room twice.
+fn arm_scene_preview_timer(state: &SharedState, s: &mut AppState) {
+    let Some(runtime) = tokio::runtime::Handle::try_current()
+        .ok()
+        .or_else(|| s.tokio_handle.clone())
+    else {
+        return;
+    };
+    let Some(mut next) = next_preview_deadline(s) else {
+        return;
+    };
+    if let Some(previous) = s.scene_preview_timer.take() {
+        previous.abort();
+    }
+    let weak = Arc::downgrade(state);
+    let timer = runtime.spawn(async move {
+        loop {
+            let (id, deadline) = next;
+            tokio::time::sleep(Duration::from_millis(
+                deadline.saturating_sub(current_epoch_ms()),
+            ))
+            .await;
+            let Some(hub) = weak.upgrade() else { break };
+            let Ok(Some(upcoming)) = tokio::task::spawn_blocking(move || {
+                let _ = expire_scene_preview(&hub, &id);
+                let s = hub.lock().ok()?;
+                next_preview_deadline(&s)
+            })
+            .await
+            else {
+                break;
+            };
+            next = upcoming;
+        }
+    });
+    s.scene_preview_timer = Some(timer.abort_handle());
+}
+
+const MAX_SCENE_PREVIEW_MS: u64 = 10 * 60_000;
+pub(crate) const MAX_ASSISTANT_PREVIEW_SECONDS: i32 = 24 * 60 * 60;
 
 pub fn do_scene_preview(
     state: &SharedState,
@@ -8034,6 +8084,7 @@ pub fn do_scene_preview(
         SceneApplySource::Stored(scene_id.to_string()),
         request,
         false,
+        MAX_SCENE_PREVIEW_MS,
     )
 }
 
@@ -8041,13 +8092,27 @@ pub fn do_scene_draft_preview(
     state: &SharedState,
     request: SceneDraftPreviewRequest,
 ) -> Result<String> {
-    do_light_target_draft_preview(state, request, false)
+    do_light_target_draft_preview(state, request, false, MAX_SCENE_PREVIEW_MS)
 }
 
-pub(crate) fn do_light_target_draft_preview(
+pub(crate) fn do_assistant_draft_preview(
     state: &SharedState,
     request: SceneDraftPreviewRequest,
     individual: bool,
+) -> Result<String> {
+    do_light_target_draft_preview(
+        state,
+        request,
+        individual,
+        MAX_ASSISTANT_PREVIEW_SECONDS as u64 * 1000,
+    )
+}
+
+fn do_light_target_draft_preview(
+    state: &SharedState,
+    request: SceneDraftPreviewRequest,
+    individual: bool,
+    duration_limit_ms: u64,
 ) -> Result<String> {
     let mut scene = request.scene;
     scene.normalize();
@@ -8060,6 +8125,7 @@ pub(crate) fn do_light_target_draft_preview(
             transition_ms: request.transition_ms,
         },
         individual,
+        duration_limit_ms,
     )
 }
 
@@ -8068,12 +8134,20 @@ fn apply_scene_preview(
     source: SceneApplySource,
     request: ScenePreviewRequest,
     individual: bool,
+    duration_limit_ms: u64,
 ) -> Result<String> {
-    let gate = state
-        .lock()
-        .map_err(|_| anyhow::anyhow!("lock"))?
-        .scene_lifecycle_transaction_lock
-        .clone();
+    // Finish any in-flight tick before publishing the trial. Queued ticks
+    // check the live target under the matching read lock before dispatch.
+    let (arbitration, gate) = {
+        let s = state.lock().map_err(|_| anyhow::anyhow!("lock"))?;
+        (
+            s.motion_scene_transaction_lock.clone(),
+            s.scene_lifecycle_transaction_lock.clone(),
+        )
+    };
+    let _guard = arbitration
+        .write()
+        .map_err(|_| anyhow::anyhow!("motion/scene transaction lock"))?;
     let transaction = gate
         .lock()
         .map_err(|_| anyhow::anyhow!("scene transaction"))?;
@@ -8099,7 +8173,10 @@ fn apply_scene_preview(
             &scene_id,
             &target_id,
             affected,
-            request.duration_ms,
+            request
+                .duration_ms
+                .unwrap_or(DEFAULT_LIGHT_SCENE_PREVIEW_MS)
+                .clamp(1_000, duration_limit_ms),
             draft.clone(),
             individual,
             &transaction,

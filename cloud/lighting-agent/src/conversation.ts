@@ -1,6 +1,7 @@
 import { Agent, getAgentByName } from "agents";
 import { DurableObject } from "cloudflare:workers";
 import { z } from "zod";
+import { previewDuration, scenePreview, temporaryOperation } from "./structured_reply.ts";
 import { id, type Step } from "./planner.ts";
 import type { Env } from "./index.ts";
 
@@ -49,10 +50,31 @@ type Data = {
   reason?: string;
   cleared?: boolean;
   claim?: string;
+  claims?: string[];
 };
 type Result = { code: number; data: Data };
 const result = (code: number, data: Data = {}): Result => ({ code, data });
 const opaque = z.string().regex(/^[a-zA-Z0-9_-]{1,120}$/);
+
+// Earlier phones accept a strict palette and build the draft's ID as
+// "chat-<plan UUID>". A UUIDv8 carries d + five hex digits of seconds while
+// retaining 98 random bits. This is only a timer hint. Session, digest and
+// one-time claim checks still use the entire ID and apply to every room.
+function phonePlan(steps: Step[], olderVoiceClient: boolean) {
+  const id = crypto.randomUUID();
+  if (!olderVoiceClient || !steps.some(s => s.operation === scenePreview))
+    return { id, steps };
+  const seconds = steps[0].arguments.duration_seconds;
+  if (typeof seconds !== "number" || !Number.isInteger(seconds) ||
+      seconds < previewDuration.minimum || seconds > previewDuration.maximum ||
+      steps.some(s => s.operation !== scenePreview || s.arguments.duration_seconds !== seconds))
+    throw new Error("Inconsistent voice scene duration");
+  return {
+    id: "d" + seconds.toString(16).padStart(5, "0") + id.slice(6, 14) + "8" + id.slice(15),
+    steps: steps.map(({ arguments: { duration_seconds, ...palette }, ...step }) =>
+      ({ ...step, arguments: palette })),
+  };
+}
 
 export class LightingConversation extends Agent<Env, Snapshot | null> {
   initialState = null;
@@ -157,6 +179,28 @@ export class LightingConversation extends Agent<Env, Snapshot | null> {
         if (step.status === "review") step.status = "cancelled";
       return this.commit(s);
     }
+    // A voice adjustment can cover more rooms than fit in Siri's deadline
+    // with three cloud round trips per room. Stage the entire batch in this
+    // clone and commit once, using the same digest and nonce rules per room.
+    if (body.batch !== undefined) {
+      const batch = z.array(z.record(z.string(), z.unknown())).length(plan.steps.length)
+        .safeParse(body.batch);
+      if (!batch.success || !plan.steps.length ||
+          !plan.steps.every((step) => temporaryOperation(step.operation)))
+        return result(400);
+      let changed = false;
+      for (const [i, entry] of batch.data.entries()) {
+        const outcome = this.advance(plan.steps[i], plan.expires, action, entry);
+        if (outcome === "unchanged") continue;
+        if (outcome) return outcome;
+        changed = true;
+      }
+      if (!changed) return result(200, this.snapshot(current));
+      const applied = this.commit(s);
+      if (action === "claim")
+        applied.data.claims = plan.steps.map((step) => step.nonce!);
+      return applied;
+    }
     const i = body.index;
     if (
       typeof i !== "number" ||
@@ -166,10 +210,21 @@ export class LightingConversation extends Agent<Env, Snapshot | null> {
     )
       return result(400);
     const step = plan.steps[i];
+    const failure = this.advance(step, plan.expires, action, body);
+    if (failure === "unchanged") return result(200, this.snapshot(current));
+    if (failure) return action === "claim"
+      ? result(409, this.snapshot(current)) : failure;
+    const applied = this.commit(s);
+    if (action === "claim") applied.data.claim = step.nonce;
+    return applied;
+  }
+  private advance(
+    step: Progress, expires: number, action: string, body: Record<string, unknown>,
+  ): Result | "unchanged" | undefined {
     if (action === "prepare") {
       if (
         step.status !== "review" ||
-        plan.expires <= Date.now() ||
+        expires <= Date.now() ||
         typeof body.digest !== "string" ||
         !/^[a-f0-9]{64}$/.test(body.digest)
       )
@@ -177,20 +232,19 @@ export class LightingConversation extends Agent<Env, Snapshot | null> {
       if (step.digest && step.digest !== body.digest)
         return result(409, { reason: "review_changed" });
       step.digest = body.digest;
-      return this.commit(s);
+      return;
     }
     if (action === "claim") {
       if (
         !step.digest ||
         step.digest !== body.digest ||
-        plan.expires <= Date.now() ||
+        expires <= Date.now() ||
         step.status !== "review"
       )
-        return result(409, this.snapshot(s));
+        return result(409);
       step.status = "claimed";
       step.nonce = crypto.randomUUID();
-      const applied = this.commit(s);
-      return result(200, { ...applied.data, claim: step.nonce });
+      return;
     }
     if (action === "receipt") {
       const parsed = outcomes.safeParse(body.outcome);
@@ -206,23 +260,23 @@ export class LightingConversation extends Agent<Env, Snapshot | null> {
               ? ["verified", "rejected"]
               : [];
         if (!allowed.includes(parsed.data)) return result(409);
-        if (step.status === parsed.data) return result(200, this.snapshot(s));
+        if (step.status === parsed.data) return "unchanged";
         if (step.status !== "awaiting_owner") return result(409);
         step.status = parsed.data;
-        return this.commit(s);
+        return;
       }
       if (typeof body.claim !== "string" || step.nonce !== body.claim)
         return result(409);
-      if (step.status !== "claimed") return result(200, this.snapshot(s));
+      if (step.status !== "claimed") return "unchanged";
       if (body.receipt !== undefined && !opaque.safeParse(body.receipt).success)
         return result(400);
       step.status = parsed.data;
       if (typeof body.receipt === "string") step.receipt = body.receipt;
-      return this.commit(s);
+      return;
     }
     return result(404);
   }
-  finish(session: string, turn: string, steps: Step[], photo: boolean): Result {
+  finish(session: string, turn: string, steps: Step[], photo: boolean, olderVoiceClient = false): Result {
     const current = this.state;
     if (!current || session !== current.session || current.active !== turn)
       return result(409);
@@ -254,10 +308,11 @@ export class LightingConversation extends Agent<Env, Snapshot | null> {
         retained.splice(disposable, 1);
       }
       s.history = retained;
+      const plan = phonePlan(steps, olderVoiceClient);
       s.plan = {
-        id: crypto.randomUUID(),
+        id: plan.id,
         expires: Date.now() + reviewLife,
-        steps: steps.map((step) => ({ ...step, status: "review" })),
+        steps: plan.steps.map((step) => ({ ...step, status: "review" })),
       };
     }
     return this.commit(s);

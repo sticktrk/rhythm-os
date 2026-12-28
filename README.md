@@ -69,6 +69,50 @@ readings. Deployments that configure AI Gateway retain model requests and
 responses in that gateway's private logs under its retention policy.
 [Lighting assistant data and deployment](cloud/lighting-agent/README.md)
 
+### Ask Rhythm with Siri
+
+On an iPhone with iOS 16 or later, sign in to Rhythm Lighting, select your
+home and connect **AI Assistant**. Say **“Hey Siri, ask Rhythm Lighting.”**
+When Siri asks what you’d like, say **“Brighten the living room a little.”**
+You can also add the **Ask Rhythm** action to a personal shortcut and fill
+in a favorite request. Apple Home and Home Assistant are optional.
+
+Temporary lighting adjustments run without another confirmation. Siri says
+“Done” when the hub accepts the commands for all eligible rooms. Individual
+lights may still be reporting their state. Siri may ask which room you mean
+or require you to unlock your phone. For a lasting change such as “Keep the
+living room brighter every evening,” open **AI Assistant** in Rhythm to
+review and approve it.
+
+Try “Light the kitchen for cooking dinner” or “Make the house festive for
+20 minutes.” With a compatible hub and assistant, Rhythm chooses a duration
+from the activity when you leave it out. A quick effect can last a few
+minutes, while dinner prep can last an hour. With no other clue, Rhythm
+uses 30 minutes. Your requested duration takes priority. The hub keeps the
+temporary look through lighting updates and resumes the current schedule
+when it ends. A new lighting request can replace the look sooner.
+
+If your app already supports temporary Siri scenes, an updated hub and cloud
+assistant can time those scenes. Timing a single colour or a time shift
+also requires an app that supports timed previews.
+
+Requests use the same cloud assistant as chat. Hosted chat saves the
+conversation and may finish after Siri stops listening. Check AI Assistant
+before repeating a request if you missed the result. With phone-executed
+chat, the iPhone also needs a reachable hub with verified owner access.
+
+To check a phrase, open **AI Assistant → More options → Siri request log**
+on the iPhone handling the request. Tap **Start logging** and keep that
+screen open while using Ask Rhythm. Lighting commands still run.
+**From Siri** shows the text the shortcut supplied before any trimming.
+**To planner** shows each outgoing message. Room names can appear as
+private references. If the last word is missing in **From Siri**, it was
+already missing when the app received the request.
+
+The log holds up to five requests in memory on that phone. It clears when
+you leave the screen, stop logging or reach ten minutes. It records no
+audio and makes no additional uploads.
+
 ## Works with your lights
 
 Rhythm speaks to whatever you already own, and gives it all one language.

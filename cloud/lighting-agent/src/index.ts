@@ -14,6 +14,7 @@ import {
   turnSchema,
 } from "./planner.ts";
 import { controlCatalog, expandSurface, proposeSchema } from "./surface.ts";
+import { temporaryOperation } from "./structured_reply.ts";
 
 export { ConversationIndex, LightingConversation, RemoteLightingChat };
 export interface Env extends ProviderConfiguration {
@@ -92,6 +93,11 @@ type RequestTrace = {
   plan_id?: string;
   step?: number;
   step_outcome?: string;
+  voice_decision?: "missing_setting" | "select_home" | "select_room" | "clarify_room" | "plan" | "answer";
+  voice_rooms_with_controls?: number;
+  room_count?: number;
+  acknowledged_rooms?: number;
+  observed_rooms?: number;
   duplicate?: boolean;
 };
 
@@ -267,6 +273,8 @@ async function route(req: Request, env: Env, trace: RequestTrace | undefined) {
             document_plans: true,
             full_configuration: true,
             outcome_controls: true,
+            whole_home_adjustments: true,
+            timed_previews: true,
             scene_drafts: true,
             room_lookup: true,
             surfaces: true,
@@ -315,6 +323,16 @@ async function route(req: Request, env: Env, trace: RequestTrace | undefined) {
       trace.step = body.index;
     const reply = await agent.control(session, op, body);
     if (reply.code === 200) {
+      if (Array.isArray(body.batch) && ["prepare", "claim", "receipt"].includes(op)) {
+        trace.room_count = body.batch.length;
+        if (op === "receipt") {
+          const plan = [reply.data.plan, ...(reply.data.history ?? [])]
+            .find((item) => item?.id === body.plan);
+          const steps = plan?.steps ?? [];
+          trace.acknowledged_rooms = steps.filter((s) => s.status === "acknowledged").length;
+          trace.observed_rooms = steps.filter((s) => s.status === "observed").length;
+        }
+      }
       if (op === "prepare") trace.step_outcome = "prepared";
       if (op === "claim") trace.step_outcome = "claimed";
       if (op === "cancel") trace.step_outcome = "cancelled";
@@ -339,12 +357,24 @@ async function route(req: Request, env: Env, trace: RequestTrace | undefined) {
       () => access(env, bearer, home, instance, "reserve"),
       { turn: turn.turn, account: auth.actor, conversation: name, route: trace.route },
     );
+    // A successful HTTP response can be a lookup or a no-op. Keep speech,
+    // room references and model text out of request logs.
+    if (turn.voice_request) {
+      trace.voice_decision = decision.missing_setting ? "missing_setting"
+        : decision.select_home ? "select_home"
+        : decision.room_query === "" ? "clarify_room"
+        : decision.room_query ? "select_room"
+        : decision.steps.length ? "plan" : "answer";
+      trace.voice_rooms_with_controls = turn.targets.filter((t) =>
+        t.included && t.ref.startsWith("r_") && t.tools.some(temporaryOperation)).length;
+    }
     await access(env, bearer, home, instance, "check");
     const reply = await agent.finish(
       session,
       turn.turn,
       decision.steps,
       Boolean(photo),
+      turn.voice_request === true && turn.timed_previews === undefined,
     );
     trace.plan_id = reply.data.plan?.id;
     if (reply.code === 200 && decision.unsupported)
@@ -360,6 +390,7 @@ async function route(req: Request, env: Env, trace: RequestTrace | undefined) {
               text: decision.text,
               proposed: decision.steps.length > 0,
               room_query: decision.room_query,
+              select_home: decision.select_home,
               ...(decision.outcome ? { outcome: decision.outcome } : {}),
               ...(decision.surface
                 ? { a2ui: expandSurface(decision.surface, turn.turn) }

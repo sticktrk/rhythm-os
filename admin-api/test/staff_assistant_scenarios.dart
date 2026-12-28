@@ -148,6 +148,58 @@ void _staffAssistantScenarios() {
       expect(service.legacyRequests, 0);
     });
 
+    test('accepts only current and exact untimed room preview schemas',
+        () async {
+      const previews = {
+        'set_room_color',
+        'try_room_offset',
+        'preview_room_scene_draft',
+      };
+      final listed =
+          await service.call('staff_list_fleet', {'hub_id': 'hub-1'});
+      final hub = listed['hubs'].single['hub_ref'];
+      Future<Map<String, dynamic>> selected() async {
+        final catalog =
+            await service.call('staff_select_hub', {'hub_ref': hub});
+        return {
+          for (final tool in catalog['tools'])
+            if (previews.contains(tool['id'])) tool['id'] as String: tool,
+        };
+      }
+
+      final current = await selected();
+      expect(current.keys, unorderedEquals(previews));
+      for (final tool in current.values) {
+        expect(
+            tool['input_schema']['properties'], contains('duration_seconds'));
+      }
+      service.editContract = (op) {
+        if (previews.contains(op['id'])) {
+          op['input_schema']['properties'].remove('duration_seconds');
+        }
+      };
+      final legacy = await selected();
+      expect(legacy.keys, unorderedEquals(previews));
+      for (final tool in legacy.values) {
+        expect(tool['input_schema']['properties'],
+            isNot(contains('duration_seconds')));
+        expect(tool['description'], isNot(contains('duration_seconds')));
+      }
+      service.role = 'support';
+      expect(await selected(), isEmpty);
+      service.role = 'admin';
+
+      service.editContract = (op) {
+        if (!previews.contains(op['id'])) return;
+        final schema = op['input_schema'];
+        schema['properties'].remove('duration_seconds');
+        schema['additionalProperties'] = true;
+      };
+      expect(await selected(), isEmpty);
+      service.editContract = null;
+      expect(await selected(), current);
+    });
+
     test('returns an actionable owner handoff without forwarding hub prose',
         () async {
       final listed =
@@ -596,6 +648,7 @@ class _StaffFixture {
   bool granted = true, rowChanged = false, duplicateInstallation = false;
   Map<String, dynamic> extraReview = {};
   Map<String, dynamic> trialReceipt = {};
+  void Function(Map<String, dynamic>)? editContract;
   int deviceCalls = 0, writes = 0, deleted = 0, legacyRequests = 0, uploads = 0;
 
   static Future<_StaffFixture> create() async {
@@ -795,6 +848,7 @@ class _StaffFixture {
     if (path == '/api/assistant/contract') {
       final operations = (jsonDecode(staffHubCatalogJson) as List)
           .cast<Map<String, dynamic>>();
+      if (editContract != null) operations.forEach(editContract!);
       return _jsonResponse({
         'operations': [
           for (final op in operations.where((op) => [
@@ -813,6 +867,9 @@ class _StaffFixture {
                 'plan_home_scene_edit',
                 'apply_home_scene_edit',
                 'audition_light',
+                'set_room_color',
+                'try_room_offset',
+                'preview_room_scene_draft',
                 'undo_room_trial',
                 'adjust_room_brightness',
                 'explain_room_output'

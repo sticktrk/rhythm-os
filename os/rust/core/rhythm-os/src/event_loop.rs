@@ -4357,15 +4357,14 @@ fn process_work_item_inner(state: &SharedState, item: WorkItem) {
             let Ok(_guard) = arbitration.read() else {
                 return;
             };
-            let scene_held = state.lock().ok().is_some_and(|s| {
-                commands::active_whole_home_scene_owner(&s, runtime.as_ref(), &settings_node_id)
-                    .is_some()
-                    || commands::active_whole_home_scene_owner(
-                        &s,
-                        runtime.as_ref(),
-                        schedule_node_id,
-                    )
-                    .is_some()
+            let scene_held = state.lock().map_or(true, |s| {
+                crate::periodic::periodic_output_held(
+                    &s,
+                    runtime.as_ref(),
+                    &node_id,
+                    &settings_node_id,
+                    schedule_node_id,
+                )
             });
             if scene_held
                 || !crate::periodic::light_dispatch_generation_current(state, dispatch_generation)
