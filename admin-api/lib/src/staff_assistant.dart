@@ -300,6 +300,31 @@ final _trustedHubOperations = {
     descriptor['id'] as String: descriptor,
 };
 
+// Older hubs have the same three preview schemas without the optional timer.
+// Compare complete schemas and advertise only local descriptions and fields.
+_Json? _matchHubSchema(_Json trusted, Object? advertised) {
+  final actual = canonicalJsonString(advertised);
+  final current = trusted['input_schema'] as _Json;
+  if (actual == canonicalJsonString(current)) return trusted;
+  const untimed = {
+    'set_room_color':
+        'Show an RGB color at the current brightness for one minute. May turn lights on. Undo with the trial ID.',
+    'try_room_offset':
+        'Show a time-shifted look for one minute. Use -60 for one hour earlier. Undo with the trial ID.',
+    'preview_room_scene_draft':
+        'Audition an unsaved Rhythm scene in one room for one minute. Undo with the trial ID.',
+  };
+  final description = untimed[trusted['id']];
+  if (description == null) return null;
+  final legacy = {
+    ...current,
+    'properties': Map<String, dynamic>.of(current['properties'])
+      ..remove('duration_seconds'),
+  };
+  if (actual != canonicalJsonString(legacy)) return null;
+  return {...trusted, 'description': description, 'input_schema': legacy};
+}
+
 class StaffAssistant {
   static const supportedVersions = [_version, '2025-03-26', '2025-11-25'];
   StaffAssistant(this.support, this.probes, this.reports, this._auditKey,
@@ -596,8 +621,6 @@ class StaffAssistant {
           trusted == null ||
           trusted['observes_household'] == true && !s.staff.isAdmin ||
           tier != trusted['tier'] ||
-          canonicalJsonString(op['input_schema']) !=
-              canonicalJsonString(trusted['input_schema']) ||
           op['location'] != 'hub' ||
           op['invocation_path'] != '/api/assistant/operations/$id' ||
           !(tier == 'read' && assistantReadOperations.contains(id) ||
@@ -606,7 +629,8 @@ class StaffAssistant {
                       tier == 'persistent_change'))) {
         continue;
       }
-      result[id] = trusted;
+      final matched = _matchHubSchema(trusted, op['input_schema']);
+      if (matched != null) result[id] = matched;
     }
     return result;
   }
