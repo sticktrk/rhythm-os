@@ -22,6 +22,11 @@ const room = "fixture-kitchen";
 const guide = "rhythm://hub/assistant/guidance/scenes";
 let planId = "fixture-review-1";
 const cloudy = "It's cloudy out, adjust the home.";
+const picker = {
+  title: "Which kitchen light?",
+  items: ["Island", "Sink", "Pantry"],
+  selectable: true,
+};
 const schema = (properties: Record<string, unknown>) => ({
   type: "object",
   properties,
@@ -36,6 +41,7 @@ const tool = (name: string, properties: Record<string, unknown>) => ({
 const string = { type: "string" };
 const advertised = [
   tool("read_rooms", {}),
+  tool("read_lighting_state", {}),
   tool("plan_home_scene", { room: string, palette: string }),
   tool("apply_home_scene", { plan_id: string, confirmed: { type: "boolean" } }),
   tool("read_plan_outcome", { plan_id: string }),
@@ -104,7 +110,7 @@ type ChatState = {
     role: string;
     text: string;
     photo?: boolean;
-    surfaces?: { title: string; items: string[] }[];
+    surfaces?: { title: string; items: string[]; selectable?: boolean }[];
   }[];
   pending: { id: string }[];
   error?: string;
@@ -248,6 +254,14 @@ test("remote chat runs discovered hub reads, a scene preview and owner approval 
             switch (params.name) {
               case "read_rooms":
                 return content({ rooms: [{ id: room, name: "Kitchen" }] });
+              case "read_lighting_state":
+                return content({
+                  nodes: picker.items.map((name, i) => ({
+                    id: "fixture-lamp-" + i, parent_id: room, name,
+                    kind: "light_device",
+                    light_capabilities: { individual_profile_overrides: false },
+                  })),
+                });
               case "plan_home_scene":
                 assert.deepEqual(params.arguments, {
                   room,
@@ -299,6 +313,23 @@ test("remote chat runs discovered hub reads, a scene preview and owner approval 
           assert(body.tools.some(({ name }) => name === "read_hub_guidance"));
           modelCalls.push({ turn: metadata.turn, call: metadata.call });
           const input = JSON.stringify(body.input);
+          if (caseName === "picker") {
+            assert.match(JSON.stringify(body), /show_lighting_card with selectable/);
+            assert.match(JSON.stringify(body), /profile_settings\.profile_overrides/);
+            if (metadata.call === 1)
+              return modelResponse({ name: "read_lighting_state", args: {} });
+            assert.match(input, /Pantry/);
+            return metadata.call === 2
+              ? modelResponse({ name: "show_lighting_card", args: picker })
+              : modelResponse("Choose the light that should stay white.");
+          }
+          if (caseName === "choice") {
+            assert.match(input, /Which kitchen light/);
+            assert.match(input, /single kitchen light/);
+            assert.match(JSON.stringify((body.input as unknown[]).at(-1)), /Pantry/);
+            assert.match(input, /individual_profile_overrides/);
+            return modelResponse("This hub only controls that group together.");
+          }
           if (caseName === "photo") {
             assert.match(input, /data:image\/jpeg;base64,/);
             return metadata.call === 1
@@ -506,6 +537,19 @@ test("remote chat runs discovered hub reads, a scene preview and owner approval 
       title: "Warm lighting",
       items: ["Amber lamp"],
     }]);
+
+    caseName = "picker";
+    const beforePicker = operations.length;
+    await send("Keep a single kitchen light white throughout the day.");
+    const choices = await finished();
+    assert.deepEqual(choices.messages.at(-1)?.surfaces, [picker]);
+    assert.deepEqual(choices.pending, []);
+    caseName = "choice";
+    await send("Pantry");
+    const selected = await finished();
+    assert.match(selected.messages.at(-1)!.text, /only controls that group/);
+    assert.equal(selected.messages.at(-1)?.surfaces, undefined);
+    assert.deepEqual(operations.slice(beforePicker), ["read_lighting_state"]);
 
     caseName = "loop";
     const loopingTurn = crypto.randomUUID();

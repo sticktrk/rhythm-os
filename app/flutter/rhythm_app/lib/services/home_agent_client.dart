@@ -64,9 +64,11 @@ class RemoteHomeAgentCard {
   RemoteHomeAgentCard.fromJson(Map card)
       : title = card['title'] as String,
         body = card['body'] as String? ?? '',
+        selectable = card['selectable'] == true,
         items = (card['items'] as List? ?? []).whereType<String>().toList();
 
   final String title, body;
+  final bool selectable;
   final List<String> items;
 }
 
@@ -116,7 +118,7 @@ class RemoteHomeAgentState {
 class HomeAgentClient {
   HomeAgentClient(
       this.endpoint, this.home, this.instance, this.token, this.current,
-      {Dio? transport})
+      {Dio? transport, this.accountId})
       : _http = transport ??
             Dio(BaseOptions(
                 connectTimeout: const Duration(seconds: 12),
@@ -125,6 +127,7 @@ class HomeAgentClient {
                 followRedirects: false));
   final Uri endpoint;
   final String home, instance;
+  final String? accountId;
   final String? Function() token;
   final bool Function() current;
   final Dio _http;
@@ -133,6 +136,7 @@ class HomeAgentClient {
   String? session;
   bool supportsSceneDrafts = false;
   bool supportsRoomLookup = false;
+  bool supportsLightChoices = false;
   bool supportsSurfaces = false;
   bool supportsDocumentPlans = false;
   bool supportsFullConfiguration = false;
@@ -145,6 +149,7 @@ class HomeAgentClient {
     session = null;
     supportsSceneDrafts = false;
     supportsRoomLookup = false;
+    supportsLightChoices = false;
     supportsSurfaces = false;
     supportsDocumentPlans = false;
     supportsFullConfiguration = false;
@@ -158,6 +163,7 @@ class HomeAgentClient {
       session = state['session'] as String;
       supportsSceneDrafts = state['scene_drafts'] == true;
       supportsRoomLookup = state['room_lookup'] == true;
+      supportsLightChoices = state['light_choices'] == true;
       supportsSurfaces = state['surfaces'] == true;
       supportsDocumentPlans = state['document_plans'] == true;
       supportsOutcomeControls = state['outcome_controls'] == true;
@@ -209,7 +215,8 @@ class HomeAgentClient {
       return null;
     }
     final client = HomeAgentClient(uri, home, instance,
-        () => auth.client.auth.currentSession?.accessToken, current);
+        () => auth.client.auth.currentSession?.accessToken, current,
+        accountId: auth.currentUserId);
     try {
       if (await client.openSession()) return client;
       client.close();

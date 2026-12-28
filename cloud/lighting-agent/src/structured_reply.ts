@@ -87,6 +87,7 @@ export function replyFormat(options: {
   voice?: boolean;
   surfaces: boolean;
   outcomes: boolean;
+  lightChoices?: boolean;
   wholeHome?: boolean;
   timedPreviews?: boolean;
   timedScenesOnly?: boolean;
@@ -181,7 +182,12 @@ export function replyFormat(options: {
     };
   if (options.outcomes)
     properties.outcome = nullable(
-      object({ component: choice(outcomeSettings), target: string }),
+      object({
+        component: choice(outcomeSettings.filter((name) =>
+          name !== "choose_light" || options.lightChoices
+        )),
+        target: string,
+      }),
     );
   if (options.lookup) properties.room_query = nullable(string);
   if (options.homeLookup) properties.select_home = { type: "boolean" };

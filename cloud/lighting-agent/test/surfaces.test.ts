@@ -99,6 +99,7 @@ test("a room tuning surface becomes a phone-proposed plan without a second infer
   try {
     const opened = (await (await post("open", {})).json()) as any;
     assert.equal(opened.surfaces, true);
+    assert.equal(opened.light_choices, true);
     assert.equal(opened.document_plans, true);
     assert.equal(opened.full_configuration, true);
     session = opened.session;

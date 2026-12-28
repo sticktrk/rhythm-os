@@ -19,14 +19,14 @@ import '../../widgets/color_wheel_picker.dart';
 import '../../widgets/info_tooltip.dart';
 import '../../widgets/pro_lock.dart';
 
-/// Presentation modes for one room's daytime color behavior.
+/// Presentation modes for a room or bulb's daytime color behavior.
 ///
 /// The mode is derived from the existing profile contract rather than stored:
 /// equal CCT endpoints are a fixed white, while a curve direct color is a
 /// fixed color.
 enum RoomDayColorMode { natural, white, color }
 
-/// Presentation modes for one room's daytime brightness behavior.
+/// Presentation modes for a room or bulb's daytime brightness behavior.
 ///
 /// Equal min/max brightness endpoints represent one fixed brightness, while
 /// distinct endpoints keep Rhythm's automatic daytime range.
@@ -361,11 +361,10 @@ class _LightProfileScreenState extends State<LightProfileScreen> {
       ? 'day_idle'
       : _selectedProfileId;
 
+  // Rooms and independently controlled bulbs use the same profile endpoints.
+  // The node and temperature capability checks still gate the editor.
   bool get _usesRoomDayColorControl =>
-      widget.isRoomScoped &&
-      widget.overrideScope == 'room' &&
-      !widget.dayLowGlowOnly &&
-      !_isSleepProfile;
+      widget.isRoomScoped && !widget.dayLowGlowOnly && !_isSleepProfile;
 
   sdk.RhythmMode _modeForProfileId(String profileId) =>
       profileId == 'sleep' ? sdk.RhythmMode.sleep : sdk.RhythmMode.day;

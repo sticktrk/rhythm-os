@@ -2,11 +2,96 @@ import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:rhythm_app/screens/hubs/lighting_chat_screen.dart';
+import 'package:rhythm_app/screens/hubs/remote_home_agent_chat.dart';
 import 'package:rhythm_app/services/customer_assistant_service.dart';
 import 'package:rhythm_app/services/home_agent_client.dart';
 import 'package:rhythm_sdk/rhythm_sdk.dart';
 
 void main() {
+  testWidgets('only a unique current choice sends its label as a chat reply',
+      (tester) async {
+    final submitted = <Map>[];
+    final cloud = Dio()
+      ..interceptors.add(InterceptorsWrapper(onRequest: (request, handler) {
+        if (request.uri.path == '/v3/turn') {
+          submitted.add(request.data as Map);
+        } else {
+          expect(request.uri.path, '/v3/open');
+        }
+        handler
+            .resolve(Response(requestOptions: request, statusCode: 200, data: {
+          'credential_id': 'connected',
+          'remote_available': true,
+          'running': false,
+          'messages': [
+            {
+              'id': 'old-choice',
+              'role': 'assistant',
+              'text': 'Which room?',
+              'surfaces': [
+                {
+                  'title': 'Room',
+                  'selectable': true,
+                  'items': ['Office', 'Den']
+                }
+              ]
+            },
+            {'id': 'room', 'role': 'user', 'text': 'Office'},
+            {
+              'id': 'current-choice',
+              'role': 'assistant',
+              'text': 'Which light?',
+              'surfaces': [
+                {
+                  'title': 'Office lights',
+                  'selectable': true,
+                  'items': ['Desk lamp', 'Pendant', 'pendant']
+                },
+                {
+                  'title': 'Room settings',
+                  'items': ['Dimmed']
+                }
+              ]
+            },
+            for (final turn in submitted)
+              {'id': turn['id'], 'role': 'user', 'text': turn['text']},
+          ],
+        }));
+      }));
+    final client = HomeAgentClient(Uri.https('assistant.invalid'), 'home',
+        'installation', () => 'account-token', () => true,
+        transport: cloud)
+      ..supportsRemoteChat = true;
+    addTearDown(client.close);
+    await tester.pumpWidget(MaterialApp(
+        home: RemoteHomeAgentChat(
+      client: client,
+      current: () => true,
+      ownerApi: ({required local}) => null,
+    )));
+    await tester.pumpAndSettle();
+    Finder choice(String name) => find.widgetWithText(ActionChip, name);
+    expect(choice('Den'), findsNothing);
+    expect(choice('Dimmed'), findsNothing);
+    expect(find.text('Dimmed'), findsOneWidget);
+    expect(tester.widget<ActionChip>(choice('Pendant')).onPressed, isNull);
+    expect(tester.widget<ActionChip>(choice('pendant')).onPressed, isNull);
+    final field = find.byType(TextField);
+    await tester.enterText(field, 'My own answer');
+    await tester.pumpAndSettle();
+    expect(tester.widget<ActionChip>(choice('Desk lamp')).onPressed, isNull);
+    await tester.enterText(field, '');
+    await tester.pumpAndSettle();
+    await tester.tap(choice('Desk lamp'));
+    await tester.pumpAndSettle();
+    expect(submitted.single.keys, unorderedEquals(['id', 'text']));
+    expect(submitted.single['text'], 'Desk lamp');
+    expect(find.byType(ActionChip), findsNothing);
+    expect(find.text('Office lights'), findsNothing);
+    expect(find.text('Which light?'), findsOneWidget);
+    expect(find.text('Desk lamp'), findsOneWidget);
+  });
+
   testWidgets('v3 retrieves a backgrounded reply and declines only its plan',
       (tester) async {
     final requests = <String>[];
@@ -149,6 +234,8 @@ void main() {
     await tester.tap(decline);
     await tester.pumpAndSettle();
     expect(find.text('The hub owner declined the change.'), findsOneWidget);
+    expect(find.text('Cloudy-day lighting'), findsNothing);
+    expect(find.text('A cloudy-day scene is ready to review.'), findsOneWidget);
     expect(legacyCalls, 0);
     expect(requests, [
       '/v3/open',

@@ -30,15 +30,15 @@ void main() {
           final result = switch (method) {
             'initialize' => {'protocolVersion': '2025-06-18'},
             'tools/list' => {
-              'tools': [
-                {'name': 'explain_room_output'},
-              ],
-            },
+                'tools': [
+                  {'name': 'explain_room_output'},
+                ],
+              },
             _ => {
-              'content': [
-                {'type': 'text', 'text': '{"canonical_brightness":42}'},
-              ],
-            },
+                'content': [
+                  {'type': 'text', 'text': '{"canonical_brightness":42}'},
+                ],
+              },
           };
           request.response.write(
             jsonEncode({
@@ -51,6 +51,7 @@ void main() {
         await request.response.close();
       });
       expect(await api.discover(), {'explain_room_output'});
+      expect(await api.readAssistantContract(), isNull);
       expect(await api.call('explain_room_output', {'room_id': 'room'}), {
         'canonical_brightness': 42,
       });
@@ -66,4 +67,55 @@ void main() {
       ]);
     },
   );
+
+  test('reads only the negotiated contract resource with the scoped token',
+      () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final api = RhythmMcpApi(
+      baseUrl: 'http://127.0.0.1:${server.port}',
+      agentToken: 'fixture-agent',
+    );
+    addTearDown(api.close);
+    const uri = 'rhythm://hub/assistant/contract';
+    var returnedUri = uri;
+    server.listen((request) async {
+      expect(request.headers.value('authorization'), 'Bearer fixture-agent');
+      final msg = jsonDecode(await utf8.decoder.bind(request).join()) as Map;
+      final method = msg['method'];
+      if (method == 'notifications/initialized') {
+        request.response.statusCode = 202;
+      } else {
+        if (method == 'resources/read') expect(msg['params'], {'uri': uri});
+        final result = switch (method) {
+          'initialize' => {
+              'protocolVersion': '2025-06-18',
+              'capabilities': {'resources': {}}
+            },
+          'tools/list' => {'tools': []},
+          'resources/read' => {
+              'contents': [
+                {
+                  'uri': returnedUri,
+                  'mimeType': 'application/json',
+                  'text':
+                      '{"operations":[{"id":"plan_node_preferences_edit","tier":"read"}]}'
+                }
+              ]
+            },
+          _ => throw StateError('Unexpected request'),
+        };
+        request.response.headers.contentType = ContentType.json;
+        request.response.write(
+            jsonEncode({'jsonrpc': '2.0', 'id': msg['id'], 'result': result}));
+      }
+      await request.response.close();
+    });
+    await api.discover();
+    final contract = await api.readAssistantContract();
+    expect(contract?.operation('plan_node_preferences_edit')?.tier,
+        RhythmAssistantTier.read);
+    returnedUri = 'rhythm://hub/assistant/other';
+    await expectLater(api.readAssistantContract(), throwsFormatException);
+  });
 }
