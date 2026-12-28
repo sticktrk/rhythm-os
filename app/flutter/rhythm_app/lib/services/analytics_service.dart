@@ -4,7 +4,12 @@ import 'package:package_info_plus/package_info_plus.dart';
 import '../backend/backend.dart';
 import '../config/app_orientation_policy.dart';
 
-enum AssistantEntry { gearMenu, rhythmPro, room }
+enum AssistantEntry { gearMenu, rhythmPro, room, siri }
+
+enum VoiceOutcome {
+  answered, acknowledged, review, clarification, unavailable, uncertain, partial,
+  cancelled, rejected, processing
+}
 
 enum LightingChatOutcome { reply, proposal, hubUnavailable, modelUnavailable }
 
@@ -98,7 +103,19 @@ class AnalyticsService {
   Future<void> logAssistantOpened(AssistantEntry source) =>
       logEvent('assistant_opened', {'source': switch(source) {
         AssistantEntry.gearMenu => 'gear_menu', AssistantEntry.rhythmPro => 'rhythm_pro', AssistantEntry.room => 'room',
+        AssistantEntry.siri => 'siri',
       }});
+
+  Future<void> logVoiceRequest(String journey, {required bool cold,
+      VoiceOutcome? outcome, int? latencyMs}) async {
+    if (!RegExp(r'^[0-9a-f-]{36}$').hasMatch(journey)) return;
+    await logEvent(outcome == null ? 'voice_request_submitted' : 'voice_request_finished', {
+      'journey_id': journey,
+      'launch': cold ? 'cold' : 'warm',
+      if (outcome != null) 'outcome': outcome.name,
+      if (latencyMs != null) 'latency_ms': latencyMs.clamp(0, 120000),
+    });
+  }
 
   Future<void> logLightingChatTurn(LightingChatOutcome outcome) =>
       logEvent('lighting_chat_turn', {'outcome': outcome.name});

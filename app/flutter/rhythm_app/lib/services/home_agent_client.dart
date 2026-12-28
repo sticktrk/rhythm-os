@@ -9,6 +9,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:supabase_flutter/supabase_flutter.dart' show FunctionException;
 import '../backend/backend.dart';
 import 'customer_assistant_service.dart';
+import 'siri_request_log.dart';
 
 /// The caller chooses the photo. The original asset and its metadata never
 /// enter the conversation or the network transport.
@@ -130,6 +131,8 @@ class HomeAgentClient {
   final String? Function() token;
   final bool Function() current;
   final Dio _http;
+  // Only set on the dedicated client for a single Ask Rhythm invocation.
+  SiriRequest? siriRequest;
   String? session;
   bool supportsSceneDrafts = false;
   bool supportsRoomLookup = false;
@@ -138,6 +141,8 @@ class HomeAgentClient {
   bool supportsDocumentPlans = false;
   bool supportsFullConfiguration = false;
   bool supportsOutcomeControls = false;
+  bool supportsWholeHomeAdjustments = false;
+  bool supportsTimedPreviews = false;
   bool supportsRemoteChat = false;
 
   Future<bool> openSession() async {
@@ -149,6 +154,8 @@ class HomeAgentClient {
     supportsDocumentPlans = false;
     supportsFullConfiguration = false;
     supportsOutcomeControls = false;
+    supportsWholeHomeAdjustments = false;
+    supportsTimedPreviews = false;
     supportsRemoteChat = false;
     try {
       final state = await call('open');
@@ -160,6 +167,8 @@ class HomeAgentClient {
       supportsSurfaces = state['surfaces'] == true;
       supportsDocumentPlans = state['document_plans'] == true;
       supportsOutcomeControls = state['outcome_controls'] == true;
+      supportsWholeHomeAdjustments = state['whole_home_adjustments'] == true;
+      supportsTimedPreviews = state['timed_previews'] == true;
       supportsFullConfiguration = state['full_configuration'] == true;
       supportsRemoteChat = state['remote_mcp_chat'] == true;
       return true;
@@ -273,6 +282,17 @@ class HomeAgentClient {
                 filename: 'lighting.jpg',
                 contentType: DioMediaType('image', 'jpeg'))
           });
+    final request = siriRequest;
+    if (request != null && method == 'turn' && photo == null) {
+      if (body['text'] case final String text when version == 'v3') {
+        request.sending(text);
+      } else if (body['messages'] case [
+        ...,
+        {'role': 'user', 'text': String text}
+      ]) {
+        request.sending(text);
+      }
+    }
     final reply = await _http.postUri(endpoint.resolve('/$version/$method'),
         data: data,
         options: Options(headers: {

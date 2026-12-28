@@ -20,6 +20,7 @@ import '../../utils/app_color_temperature.dart';
 import '../../widgets/assistant_chat_widgets.dart';
 import '../../widgets/assistant_day_comparison.dart';
 import '../../widgets/solar_orbit.dart' show CelestialColors;
+import 'siri_request_log_screen.dart';
 
 class HomeAgentChat extends StatefulWidget {
   const HomeAgentChat(
@@ -64,7 +65,8 @@ class _Transcript {
   }
 }
 
-class _HomeAgentChatState extends State<HomeAgentChat> {
+class _HomeAgentChatState extends State<HomeAgentChat>
+    with WidgetsBindingObserver {
   final _input = TextEditingController(), _scroll = ScrollController();
   static ((Uri, String, String, String, String), _Transcript)? _recent;
   var _transcript = _Transcript();
@@ -98,6 +100,7 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
   bool _showTrial = false;
   bool _busy = false;
   bool _designingScene = false;
+  bool _showSiriLog = false;
   bool get _live => mounted && widget.current();
   List<CustomerAction> get _steps => (_plan?['steps'] as List? ?? [])
       .whereType<Map>()
@@ -115,11 +118,21 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _run(_open);
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Another device or Siri can leave a persistent plan for this resident.
+    if (state == AppLifecycleState.resumed && _catalog != null) {
+      unawaited(_run(_refresh));
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _input.dispose();
     _scroll.dispose();
     _tuning.dispose();
@@ -631,7 +644,7 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
         }
         final draft = design ? catalog.generatedSceneTarget : null;
         final context = draft == null
-            ? await catalog.context(redacted, _focus, _motion)
+            ? await catalog.context(redacted, _focus, motion: _motion)
             : [_sceneContext(draft, 'plan_generated_home_scene')];
         if (!_live) return;
         if (_designingScene != design) setState(() => _designingScene = design);
@@ -695,9 +708,9 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
         photo == null &&
         widget.client.supportsSurfaces &&
         catalog.canTuneRooms;
-    var turn = <String, dynamic>{
-      'turn': const Uuid().v4(),
-      'messages': [
+    var turn = catalog.turn(
+      id: const Uuid().v4(),
+      messages: [
         if (includeHistory)
           for (final pair in history.skip(
               (history.length - priorPairs).clamp(0, history.length))) ...[
@@ -710,22 +723,13 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
         ],
         {'role': 'user', 'text': redacted}
       ],
-      'targets': context,
-      if (context.any((row) => row.containsKey('configuration')))
-        'share_configuration': true,
-      if (catalog.modelContract(context) case final contract?)
-        'contract': contract,
-      if (widget.client.supportsOutcomeControls) 'outcomes': true,
-      if (_canChooseLight && !scene && photo == null) 'light_choices': true,
-      if (roomLookup != null) 'room_lookup': roomLookup,
-      if (roomLookup == true &&
-          catalog.rooms.length == 1 &&
-          catalog.rooms.single.ref == _focus)
-        'sole_room': true,
-      if (lightRequest == null && !scene && _motion != null) 'motion': _motion,
-      'selected': scene ? null : _focus,
-      if (surfaces) 'surfaces': true
-    };
+      context: context,
+      lookup: roomLookup,
+      motion: lightRequest == null && !scene ? _motion : null,
+      selected: scene ? null : _focus,
+      surfaces: surfaces,
+      lightChoices: _canChooseLight && !scene && photo == null,
+    );
     _input.clear();
     setState(() => _photo = null);
     _add(prompt.isEmpty ? 'Shared a photo' : prompt, resident: true);
@@ -750,20 +754,15 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
         final scoped = await catalog.context(inferred.ref, inferred.ref);
         if (!_live) return;
         _focus = inferred.ref;
-        turn = {
-          'turn': const Uuid().v4(),
-          'messages': turn['messages'],
-          'room_lookup': false,
-          if (widget.client.supportsOutcomeControls) 'outcomes': true,
-          if (_canChooseLight) 'light_choices': true,
-          'targets': scoped,
-          if (scoped.any((row) => row.containsKey('configuration')))
-            'share_configuration': true,
-          if (catalog.modelContract(scoped) case final contract?)
-            'contract': contract,
-          'selected': inferred.ref,
-          if (surfaces) 'surfaces': true
-        };
+        turn = catalog.turn(
+          id: const Uuid().v4(),
+          messages: turn['messages'],
+          lookup: false,
+          context: scoped,
+          selected: inferred.ref,
+          surfaces: surfaces,
+          lightChoices: _canChooseLight,
+        );
         reply = await widget.client.call('turn', turn);
         if (!_live) return;
       }
@@ -791,11 +790,7 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
           answer.isNotEmpty &&
           _roomQuestion == null &&
           _lightQuestion == null) {
-        var visible = answer;
-        for (final t in catalog.targets.values) {
-          visible = visible.replaceAll(t.ref, catalog.targetLabel(t));
-        }
-        _add(visible);
+        _add(catalog.displayText(answer));
       }
       if (surfaces && reply['a2ui'] != null) await _showSurface(reply['a2ui']);
       if (!_live) return;
@@ -1211,7 +1206,7 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
           if (preview == null) return;
           // Re-read current scope just before consuming permission to dispatch.
           // For saved settings the hub validates the original reviewed plan on apply.
-          if (LightingProposal.supported.contains(preview.operation)) {
+          if (HomeAgentCatalog.voiceTools.contains(preview.operation)) {
             final fresh =
                 await _catalog!.review(step, widget.client.instance, planId);
             if (fresh.digest != preview.digest) {
@@ -1287,20 +1282,10 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
               outcome = res['status'] == 'queued' ? 'queued' : 'partial';
             } else if (res['room_id'] == preview.target.id &&
                 res['server_acknowledged'] == true) {
-              final lights = (res['light_readback'] as List? ?? [])
-                  .whereType<Map>()
-                  .where((l) => l['control_scope'] != 'outside_ha_selection')
-                  .toList();
-              final fresh = lights
-                  .where((l) =>
-                      l['verification'] == 'fresh_device_readback' &&
-                      l['observed'] is Map)
-                  .length;
-              outcome = lights.isNotEmpty && fresh == lights.length
-                  ? 'observed'
-                  : 'acknowledged';
+              final evidence = lightingEvidence(res);
+              outcome = evidence.outcome;
               _add(
-                  '${_catalog!.targetLabel(preview.target)}: the hub accepted the adjustment. Fresh readings from $fresh of ${lights.length} managed lights.');
+                  '${_catalog!.targetLabel(preview.target)}: the hub accepted the adjustment. Fresh readings from ${evidence.fresh} of ${evidence.total} managed lights.');
             }
           } catch (e) {
             if (e is DioException &&
@@ -1568,6 +1553,11 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
 
   @override
   Widget build(BuildContext context) {
+    if (_showSiriLog) {
+      return SiriRequestLogScreen(
+          current: widget.current,
+          close: () => setState(() => _showSiriLog = false));
+    }
     final steps = _steps,
         plan = _previousPlan ? null : _plan,
         catalog = _catalog;
@@ -1594,7 +1584,9 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
                   tooltip: 'More options',
                   icon: const Icon(Icons.more_horiz),
                   onSelected: (v) {
-                    if (v == 'configuration') {
+                    if (v == 'siri') {
+                      setState(() => _showSiriLog = true);
+                    } else if (v == 'configuration') {
                       _configurationSharing();
                     } else if (v == 'history') {
                       _historyMenu();
@@ -1607,6 +1599,9 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
                     }
                   },
                   itemBuilder: (_) => [
+                        if (SiriRequestLogScreen.available)
+                          const PopupMenuItem(
+                              value: 'siri', child: Text('Siri request log')),
                         if (catalog != null &&
                             (widget.client.supportsFullConfiguration ||
                                 catalog.documentPlans.isNotEmpty))
@@ -1737,7 +1732,7 @@ class _HomeAgentChatState extends State<HomeAgentChat> {
                                       : _statusColor(s['status']),
                                   proof: switch (_reviews[i]) {
                                     final review?
-                                        when !LightingProposal.supported
+                                        when !HomeAgentCatalog.voiceTools
                                                 .contains(review.operation) &&
                                             review.proof.isNotEmpty =>
                                       review.proof,

@@ -21,7 +21,7 @@
     "id": "offsets",
     "title": "Offsets and trials",
     "uri": "rhythm://hub/assistant/guidance/offsets",
-    "text": "A time offset samples another point on the same profile. A brightness offset changes the level separately. Turning a room off and on can preserve offsets. Reset clears them, and crossing solar midnight clears time and brightness offsets. Trying an offset returns a room-bound restoration handle. Absorbing it edits the shared profile and clears offsets on other affected nodes, so inspect the full scope.",
+    "text": "A time offset samples another point on the same profile. A brightness offset changes the level separately. Turning a room off and on can preserve offsets. Reset clears them, and crossing solar midnight clears time and brightness offsets. Trying an offset returns a room-bound restoration handle. For a trial, offset_minutes selects the point on the curve and duration_seconds controls how long to show it. The duration defaults to 60 seconds if omitted. Absorbing it edits the shared profile and clears offsets on other affected nodes, so inspect the full scope.",
     "operations": [
       "try_room_offset",
       "plan_room_offset",
@@ -31,6 +31,7 @@
       "return_room_to_schedule"
     ],
     "scenario_tests": [
+      "scenario_assistant_room_lighting::voice_preview_duration_is_bounded_optional_and_owned_by_the_hub",
       "scenario_brightness_offset::reset_clears_all_offsets",
       "scenario_brightness_offset_persistence::dim_up_offset_survives_off_then_on_cycle",
       "scenario_assistant_room_lighting::absorb_lists_every_cleared_offset_and_rejects_a_changed_neighbor_atomically"
@@ -65,17 +66,20 @@
     "id": "scene-holds",
     "title": "What a whole-home scene holds",
     "uri": "rhythm://hub/assistant/guidance/scene-holds",
-    "text": "Applying a whole-home scene establishes Mood bindings for eligible managed targets. Automatic Day/Sleep boundaries, schedule replay and ordinary rediscovery preserve held scene output. A manual mode change can apply its room defaults and leave the scene. A room in ordinary custom Mood can still follow its scheduled default. Read the current binding before changing a scene. A room dim button adjusts brightness while keeping the scene colour.",
+    "text": "Applying a whole-home scene establishes Mood bindings for eligible managed targets. Automatic Day/Sleep boundaries, schedule replay and ordinary rediscovery preserve held scene output. A manual mode change can apply its room defaults and leave the scene. A room in ordinary custom Mood can still follow its scheduled default. Read the current binding before changing a scene. A room dim button adjusts brightness while keeping the scene colour. Temporary room colours and draft scenes keep the saved binding. Set duration_seconds to 1–86400 whole seconds, or omit it for 60 seconds. Periodic updates skip the affected lights until the trial ends. The hub resumes current lighting on expiry unless another command has replaced the trial.",
     "operations": [
       "plan_home_scene_edit",
       "plan_scene_edit",
       "plan_scene_preview_commit_edit",
       "preview_room_scene_draft",
+      "set_room_color",
       "apply_room_scene",
       "explain_room_output",
       "set_house_lighting_mode"
     ],
     "scenario_tests": [
+      "scenario_assistant_room_lighting::voice_preview_survives_queued_ticks_until_replaced_or_ended",
+      "scenario_assistant_room_lighting::voice_preview_deadline_restores_only_the_due_room_between_ticks",
       "scenario_home_scene_automatic_hold::global_sleep_default_must_not_exit_halloween",
       "scenario_home_scene_automatic_hold::manual_mode_exit_and_ordinary_custom_mood_keep_existing_schedule_behavior",
       "scenario_home_scene_brightness::home_scene_suppresses_direct_child_motion_even_with_a_custom_child_binding",

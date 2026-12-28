@@ -455,11 +455,13 @@ pub struct AppState {
     pub trial_recovery_loaded: bool,
     /// Ephemeral light scene previews keyed by preview ID.
     pub light_scene_previews: HashMap<String, crate::scenes::LightScenePreviewSession>,
+    /// One wakeup for the earliest live preview, independent of the adaptive cycle.
+    pub scene_preview_timer: Option<tokio::task::AbortHandle>,
     /// Serializes stored-scene definition changes with projection, dispatch,
     /// and committed runtime state. This lock remains held while the external
     /// topology lock is temporarily released for ordinary light dispatch.
     pub scene_lifecycle_transaction_lock: Arc<Mutex<()>>,
-    /// Outermost arbitration between whole-home scene commits/brightness and
+    /// Outermost arbitration between scene previews, whole-home commits/brightness and
     /// automatic dispatch (motion, schedules and ticks). Acquire before
     /// node-command, scene-lifecycle and external-topology gates.
     pub motion_scene_transaction_lock: Arc<RwLock<()>>,
@@ -1104,6 +1106,7 @@ impl Default for AppState {
             assistant_light_plans: Default::default(),
             trial_recovery_loaded: false,
             light_scene_previews: HashMap::new(),
+            scene_preview_timer: None,
             scene_lifecycle_transaction_lock: Arc::new(Mutex::new(())),
             motion_scene_transaction_lock: Arc::new(RwLock::new(())),
             active_mode: factory_default_active_mode(),
@@ -1284,6 +1287,7 @@ impl AppState {
         self.light_scene_previews.values().any(|preview| {
             preview.expires_at_epoch_ms >= now_epoch_ms
                 && (preview.target_node_id == node_id
+                    || preview.remaining_light_ids.contains(node_id)
                     || preview
                         .affected_node_ids
                         .iter()

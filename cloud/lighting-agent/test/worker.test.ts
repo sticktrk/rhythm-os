@@ -91,6 +91,21 @@ test("resident turns, image evidence, two-phone claims, lost replies and erasure
                     /^data:image\/jpeg;base64,/,
                   );
                   decision = { text: "Lighting advice", steps: [] };
+                } else if (message.content === "Set the lights to") {
+                  decision = { text: "", steps: [], select_home: false, room_query: null, missing_setting: true };
+                } else if (message.content === "Dim the whole house") {
+                  decision = {
+                    text: "Dim the home",
+                    steps: [{ ...roomSteps[0], target: "all_eligible_rooms" }],
+                  };
+                } else if (message.content === "Give the house an hour of dinner lighting") {
+                  decision = {
+                    text: "Dinner lighting.",
+                    steps: [{
+                      target: "all_eligible_rooms", operation: "preview_room_scene_draft",
+                      arguments: { ...draftStep.arguments, duration_seconds: 3600 },
+                    }],
+                  };
                 } else if (message.content === roomRequest) {
                   decision = {
                     text: "",
@@ -409,6 +424,84 @@ test("resident turns, image evidence, two-phone claims, lost replies and erasure
     assert.doesNotMatch(progress, /room_query|room_lookup|potting room/);
     assert.ok(!progress.includes(roomRequest));
     assert.equal(modelCalls, 4); // One inference each for the room plan, photo, scene draft, and room lookup.
+    assert.equal(opened.whole_home_adjustments, true);
+    assert.equal(opened.timed_previews, true);
+    const targets = Array.from({ length: 16 }, (_, i) => ({
+      ref: "r_" + i.toString(16).padStart(24, "0"),
+      included: true,
+      tools: ["adjust_room_brightness"],
+    }));
+    res = await post("turn", {
+      turn: crypto.randomUUID(),
+      messages: [{ role: "user", text: "Dim the whole house" }],
+      targets,
+      whole_home_adjustments: true,
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    const house = ((await res.json()) as any).plan;
+    assert.equal(house.steps.length, targets.length);
+    const batch = targets.map((_, i) => ({ digest: i.toString(16).repeat(64) }));
+    const key = { plan: house.id, batch };
+    assert.equal((await post("prepare", key)).status, 200);
+    const stale = structuredClone(key);
+    stale.batch[15].digest = "a".repeat(64);
+    assert.equal((await post("claim", stale)).status, 409);
+    // A failure at the very last step must not consume any earlier claims.
+    const claims = await Promise.all([post("claim", key), post("claim", key)]);
+    assert.deepEqual(claims.map((r) => r.status).sort(), [200, 409]);
+    const nonces = ((await claims.find((r) => r.ok)!.json()) as any).claims as string[];
+    assert.equal(new Set(nonces).size, 16);
+    const receipt = { plan: house.id, batch: nonces.map((claim, i) =>
+      ({ claim, outcome: i === 1 ? "uncertain" : "acknowledged" })) };
+    const wrong = structuredClone(receipt);
+    wrong.batch[15].claim = nonces[0];
+    assert.equal((await post("receipt", wrong)).status, 409);
+    const pending = ((await (await post("status")).json()) as any).plan.steps;
+    assert.ok(pending.every((s: any) => s.status === "claimed" && !s.nonce));
+    const received = await post("receipt", receipt);
+    assert.equal(received.status, 200);
+    const repeated = await post("receipt", receipt);
+    assert.equal(((await repeated.json()) as any).revision, ((await received.json()) as any).revision);
+    const recorded = ((await (await post("status")).json()) as any).plan.steps;
+    assert.deepEqual(recorded.map((s: any) => s.status), receipt.batch.map((r) => r.outcome));
+    // Status can still include an older plan. A clipped command never revives it.
+    const incomplete = await post("turn", {
+      turn: crypto.randomUUID(), voice_request: true, whole_home_adjustments: true,
+      room_lookup: true, selected: null,
+      messages: [{ role: "user", text: "Set the lights to" }],
+      targets: targets.map(t => ({ ...t, included: false, tools: [] })),
+    });
+    assert.equal(incomplete.status, 200);
+    const retry = await incomplete.json() as any;
+    assert.equal(retry.proposed, false);
+    assert.equal(retry.select_home, undefined);
+    assert.equal(retry.room_query, undefined);
+    assert.match(retry.text, /setting first/i);
+    assert.deepEqual(((await (await post("status")).json()) as any).plan.steps, recorded);
+    // Both generations must be able to claim the exact plan they reviewed.
+    for (const phone of [{}, { timed_previews: true }]) {
+      const response = await post("turn", {
+        ...phone, turn: crypto.randomUUID(), voice_request: true, whole_home_adjustments: true,
+        messages: [{ role: "user", text: "Give the house an hour of dinner lighting" }],
+        targets: targets.map(t => ({ ...t, tools: ["preview_room_scene_draft"] })),
+      });
+      assert.equal(response.status, 200, await response.clone().text());
+      const plan = ((await response.json()) as any).plan;
+      const modern = "timed_previews" in phone;
+      assert.match(plan.id, modern ? /^.{14}4/ : /^d00e10..-....-8...-[89ab]/);
+      assert.equal(plan.steps.length, targets.length);
+      for (const step of plan.steps) {
+        assert.equal(step.arguments.duration_seconds, modern ? 3600 : undefined);
+        assert.equal(Object.keys(step.arguments).length, modern ? 4 : 3);
+      }
+      const sceneKey = { plan: plan.id, batch };
+      assert.equal((await post("prepare", sceneKey)).status, 200);
+      if (!modern) {
+        const changed = { plan: "d00011" + plan.id.slice(6), batch };
+        assert.equal((await post("claim", changed)).status, 409);
+      }
+      assert.equal((await post("claim", sceneKey)).status, 200);
+    }
     assert.equal((await post("forget")).status, 200);
     await new Promise((resolve) => setTimeout(resolve, 120));
     assert.equal((await post("status")).status, 410);

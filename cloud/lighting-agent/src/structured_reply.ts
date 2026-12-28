@@ -2,6 +2,15 @@ import { lightingTools } from "../../../tools/app/supabase/functions/customer-as
 import type { Contract } from "./contract.ts";
 import { outcomeSettings, tuningSettings } from "./surface.ts";
 
+// Only a phone that advertises the temporary scene operation can turn a
+// small validated palette into a hub scene. The model never writes a scene ID.
+export const scenePreview = "preview_room_scene_draft";
+export const previewDuration = { type: "integer", minimum: 1, maximum: 86400 } as const;
+export const timedPreview = (id: string) =>
+  id === scenePreview || id === "set_room_color" || id === "try_room_offset";
+export const temporaryOperation = (id: string) =>
+  id === scenePreview || Object.hasOwn(lightingTools, id);
+
 type Shape = Record<string, unknown>;
 const object = (properties: Record<string, Shape | boolean>) => ({
   type: "object",
@@ -75,27 +84,32 @@ export const unsupportedFeatures = [
 
 export function replyFormat(options: {
   draft: boolean;
+  voice?: boolean;
   surfaces: boolean;
   outcomes: boolean;
   lightChoices?: boolean;
+  wholeHome?: boolean;
+  timedPreviews?: boolean;
+  timedScenesOnly?: boolean;
   lookup: boolean;
+  homeLookup?: boolean;
   targets: { ref: string; tools: string[] }[];
   contract?: Contract;
   reads?: { target: string; operation: string }[];
 }) {
-  const palette = object({
+  const paletteFields = {
     color_1: string,
     color_2: string,
     color_3: nullable(string),
     color_4: nullable(string),
     brightness_percent: { type: "integer", minimum: 1, maximum: 100 },
-  });
+  };
   if (options.draft)
     return {
       type: "json_schema",
       name: "scene_design",
       strict: true,
-      schema: object({ text: string, palette: nullable(palette) }),
+      schema: object({ text: string, palette: nullable(object(paletteFields)) }),
     };
   const variants: Shape[] = [];
   const advertised = new Set(options.contract?.operations.map((op) => op.id));
@@ -124,8 +138,13 @@ export function replyFormat(options: {
     let args: Shape;
     if (advertised.has(id)) {
       continue;
-    } else if (descriptor) args = object(descriptor.fields);
-    else if (id === "plan_home_scene_edit") args = object({});
+    } else if (id === scenePreview || descriptor) {
+      args = object({
+        ...(descriptor?.fields ?? paletteFields),
+        ...((options.timedPreviews && timedPreview(id)) || (options.timedScenesOnly && id === scenePreview)
+          ? { duration_seconds: previewDuration } : {}),
+      });
+    } else if (id === "plan_home_scene_edit") args = object({});
     else if (id === "plan_light_schedule_edit")
       args = object({
         transition: choice(["only", "all", "day", "sleep"]),
@@ -137,7 +156,7 @@ export function replyFormat(options: {
     variants.push(
       object({
         operation: choice([id]),
-        target: choice(targets),
+        target: choice(temporaryOperation(id) && options.wholeHome ? ["all_eligible_rooms"] : targets),
         arguments: args,
       }),
     );
@@ -147,7 +166,7 @@ export function replyFormat(options: {
     steps: variants.length
       ? {
           type: "array",
-          maxItems: 8,
+          maxItems: options.targets.length,
           items: variants.length === 1 ? variants[0] : { anyOf: variants },
         }
       : { type: "array", maxItems: 0, items: string },
@@ -171,6 +190,8 @@ export function replyFormat(options: {
       }),
     );
   if (options.lookup) properties.room_query = nullable(string);
+  if (options.homeLookup) properties.select_home = { type: "boolean" };
+  if (options.voice) properties.missing_setting = { type: "boolean" };
   if (options.surfaces)
     properties.surface = nullable(
       object({

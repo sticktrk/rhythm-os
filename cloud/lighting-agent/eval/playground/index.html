@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>Lighting planner · Rhythm</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="wrap bar">
+        <div class="brand">
+          <svg viewBox="0 0 36 36" aria-hidden="true" class="logo">
+            <path
+              d="M3 22a15 15 0 0 1 30 0M8 22a10 10 0 0 1 20 0M13 22a5 5 0 0 1 10 0M5 27h26M11 32h14"
+            /></svg
+          >Rhythm
+        </div>
+        <div class="model">
+          <span id="model">Connecting…</span> <span class="preview">Preview only</span>
+        </div>
+      </div>
+    </header>
+    <main class="wrap">
+      <div class="title">
+        <h1>Lighting planner</h1>
+        <span class="sub">Temporary lighting · Sample home</span>
+      </div>
+      <form id="form">
+        <div class="command">
+          <svg aria-hidden="true" viewBox="0 0 24 24">
+            <path d="M2 10v4m5-9v14m5-17v20m5-15v10m5-7v4" />
+          </svg>
+          <input
+            id="phrase"
+            aria-label="Lighting command"
+            maxlength="3200"
+            required
+            autofocus
+            value="Make the house feel like Christmas"
+            placeholder="What would you ask Rhythm?"
+            autocomplete="off"
+          />
+          <button id="run" type="submit" disabled>
+            <span>Run</span
+            ><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6" /></svg>
+          </button>
+        </div>
+        <div id="examples" aria-label="Try an example">
+          <button type="button">Make it feel like Christmas</button>
+          <button type="button">Light the kitchen for cooking dinner</button>
+          <button type="button">Give me a quick disco scene</button>
+          <button type="button">Make the house blue for 10 minutes</button>
+          <button type="button">Dim the whole house by 15%</button>
+          <button type="button">Make every room blue except the bedroom</button>
+        </div>
+      </form>
+      <section class="panels">
+        <div class="home panel">
+          <div class="heading">
+            <h2>Sample home</h2>
+            <select id="active" aria-label="Number of active rooms"></select>
+          </div>
+          <div id="rooms"></div>
+          <div class="legend">
+            <span class="target">Targeted</span><span class="active">Active</span
+            ><span>Standby</span>
+          </div>
+        </div>
+        <div class="output panel">
+          <div class="heading">
+            <h2>Decision</h2>
+            <button id="json" type="button" hidden>View JSON</button>
+          </div>
+          <div id="decision" aria-live="polite"></div>
+          <div id="raw" hidden>
+            <button type="button" id="copy">Copy JSON</button>
+            <pre></pre>
+          </div>
+        </div>
+      </section>
+      <details id="history" hidden open>
+        <summary>Recent runs</summary>
+        <div id="runs"></div>
+      </details>
+      <footer>
+        Each run sends your command and sample lighting data to OpenAI. No commands go to a hub.
+      </footer>
+    </main>
+  </body>
+</html>

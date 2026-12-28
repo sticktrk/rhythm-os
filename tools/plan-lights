@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n "${RHYTHM_PLANNER_ENV_FILE:-}" && "$RHYTHM_PLANNER_ENV_FILE" != /* ]]; then
+    export RHYTHM_PLANNER_ENV_FILE="$PWD/$RHYTHM_PLANNER_ENV_FILE"
+fi
+cd "$(dirname "$0")/../cloud/lighting-agent"
+if [[ ${1:-} == --help ]]; then
+    echo 'Usage: tools/plan-lights ["command" ...]'
+    echo 'With no arguments, serve the lighting planner on localhost (PORT defaults to 4717).'
+    echo 'Set OPENAI_API_KEY or RHYTHM_PLANNER_ENV_FILE. Each request uses the paid model API.'
+    exit 0
+fi
+export RHYTHM_PLANNER_ROOT="$PWD"
+export RHYTHM_PLANNER_CONFIG
+RHYTHM_PLANNER_CONFIG="$(node --import tsx eval/plan.ts --config "$@")"
+cd ../../app/flutter/rhythm_app
+exec flutter test --no-pub --reporter expanded test/parity/voice_commands.dart
