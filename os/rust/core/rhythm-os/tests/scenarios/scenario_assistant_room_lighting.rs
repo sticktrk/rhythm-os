@@ -2010,6 +2010,57 @@ async fn voice_preview_reads_timed_cloud_scene_ids_from_older_phones() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn voice_preview_resume_preserves_recovery_for_a_hard_off_room() {
+    use rhythm_os::storage::{FileStorage, Storage};
+    let (h, spy) = TestHarness::with_spy_controller();
+    let (rooms, devices) = rooms_with_lights(&[("den", "Den")]);
+    let h = h.with_discovery(rooms, devices);
+    h.sync();
+    let den = h.resolve("den");
+    let data = tempfile::tempdir().unwrap();
+    let storage = std::sync::Arc::new(FileStorage::new(data.path().to_str().unwrap()).unwrap());
+    h.state.lock().unwrap().storage = Some(storage.clone());
+    let (status, off) = operation(
+        &h,
+        "control_room_power",
+        json!({"room_id":den,"power":"hard_off"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{off}");
+    spy.reset();
+    let (status, trial) = operation(
+        &h,
+        "set_room_color",
+        json!({"room_id":den,"red":255,"green":0,"blue":0}),
+    )
+    .await;
+    assert_eq!(status, 200, "{trial}");
+    assert_eq!(spy.turn_on_count(), 1);
+    spy.reset();
+    let (status, resumed) = operation(
+        &h,
+        "return_room_to_schedule",
+        json!({"room_id":den,"behavior":"resume"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{resumed}");
+    assert!(h.snapshot(&den).unwrap().hard_off);
+    assert!(spy.turn_on_calls().is_empty() && spy.turn_off_calls().is_empty());
+    let recovery = storage.load_trial_recovery().unwrap();
+    assert_eq!(recovery.len(), 1);
+    assert_eq!(json!(recovery[0].id), trial["trial_id"]);
+    let (status, undo) = operation(
+        &h,
+        "undo_room_trial",
+        json!({"room_id":den,"trial_id":trial["trial_id"]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{undo}");
+    assert_eq!(spy.turn_off_calls(), [den]);
+    assert!(storage.load_trial_recovery().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn voice_preview_deadline_restores_only_the_due_room_between_ticks() {
     use rhythm_os::server_event::ServerEvent;
     use std::time::Duration;

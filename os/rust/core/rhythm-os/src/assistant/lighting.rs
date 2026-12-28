@@ -2027,7 +2027,7 @@ fn run(state: &SharedState, id: &str, args: &Value) -> Result<Value> {
     let mut unresolved = Vec::new();
     // Remember only the room trial this command could supersede. Never
     // discard a replacement that started while the hub was doing I/O.
-    let previous = lock(state)?
+    let mut previous = lock(state)?
         .light_scene_previews
         .values()
         .find(|p| {
@@ -2055,7 +2055,12 @@ fn run(state: &SharedState, id: &str, args: &Value) -> Result<Value> {
                     "behavior",
                     &["resume", "reset_offsets", "scheduled_default"],
                 )? {
-                    "resume" => "rhythm_on",
+                    "resume" => {
+                        // Enabling adaptation sends no output. Keep the trial so
+                        // Undo or expiry can still restore a hard-off or held room.
+                        previous = None;
+                        "rhythm_on"
+                    }
                     "reset_offsets" => "reset",
                     _ => "reset_to_mode_default",
                 },
