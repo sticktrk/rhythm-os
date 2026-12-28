@@ -643,6 +643,48 @@ void main() {
     expect(writes.single.containsKey('duration_seconds'), isFalse);
   });
 
+  test('chat can review pending Siri timers without offering voice scenes',
+      () async {
+    agent.supportsWholeHomeAdjustments = true;
+    agent.supportsTimedPreviews = true;
+    final source = hub(timed: true);
+    final voice = await HomeAgentCatalog.load(source, agent, voice: true);
+    final chat = await HomeAgentCatalog.load(source, agent);
+    final room = agent.reference('r', 'a');
+    final scope = await chat.context(room, room);
+    expect(scope.singleWhere((r) => r['ref'] == room)['tools'],
+        isNot(contains(HomeAgentCatalog.scenePreview)));
+    final turn =
+        chat.turn(id: 'chat', messages: [], context: scope, selected: room);
+    expect(turn.containsKey('timed_previews'), isFalse);
+    for (final entry in <String, CustomerAction>{
+      'set_room_color': {'red': 20, 'green': 0, 'blue': 50},
+      'try_room_offset': {'offset_minutes': -60},
+      HomeAgentCatalog.scenePreview: {
+        'color_1': '#FF5500',
+        'color_2': '#008833',
+        'brightness_percent': 45
+      },
+    }.entries) {
+      agent.add('a', entry.key, {...entry.value, 'duration_seconds': 2700});
+      final step = agent.steps.last;
+      final spoken = await voice.review(step, agent.instance, _Agent.planId);
+      final pending = await chat.review(step, agent.instance, _Agent.planId);
+      expect(pending.digest, spoken.digest);
+      expect(pending.arguments, spoken.arguments);
+      expect(pending.detail, contains('45 minutes'));
+    }
+    final scene = agent.steps.last;
+    final older = await HomeAgentCatalog.load(hub(), agent);
+    await expectLater(older.review(scene, agent.instance, _Agent.planId),
+        throwsFormatException);
+    final restricted = await HomeAgentCatalog.load(
+        hub(timed: true, requireApproval: true), agent);
+    await expectLater(restricted.review(scene, agent.instance, _Agent.planId),
+        throwsStateError);
+    expect(writes, isEmpty);
+  });
+
   test('scene durations use the units residents requested', () {
     expect(HomeAgentCatalog.previewDurationLabel(1), '1 second');
     expect(HomeAgentCatalog.previewDurationLabel(1020), '17 minutes');

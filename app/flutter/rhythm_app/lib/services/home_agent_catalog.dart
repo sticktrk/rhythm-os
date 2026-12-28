@@ -356,8 +356,8 @@ class HomeAgentCatalog {
             'New whole-home scene', 'd', {'plan_generated_home_scene'})
         : null;
     // Neither an old planner nor an old hub understands a custom timer.
-    final timed = voice &&
-        client.supportsWholeHomeAdjustments &&
+    // Chat can reopen a pending voice plan. Only voice turns advertise timers.
+    final timed = client.supportsWholeHomeAdjustments &&
         client.supportsTimedPreviews &&
         previewTools.every((op) {
           final properties =
@@ -970,6 +970,21 @@ class HomeAgentCatalog {
     return value;
   }
 
+  bool canRunTemporary(String id) {
+    final op = hub.contract?.operation(id);
+    return hub.contract?.schemaVersion == 1 &&
+        voiceTools.contains(id) &&
+        op != null &&
+        op.tier == RhythmAssistantTier.temporaryLightOutput &&
+        op.effect == 'temporary_light_output' &&
+        op.location == 'hub' &&
+        op.method == 'POST' &&
+        op.invocationPath == '/api/assistant/operations/$id' &&
+        op.confirmation == 'session_probe_permission' &&
+        !op.requiresOwnerApproval &&
+        !op.physicalConfirmationRequired;
+  }
+
   Future<AgentReview> review(
       CustomerAction step, String instance, String journey,
       {CustomerAction? initialOutput}) async {
@@ -978,8 +993,14 @@ class HomeAgentCatalog {
         : targets[step['target']];
     final op = step['operation'] as String;
     final tuning = op == 'plan_room_tuning' && target?.kind == 'r';
-    if (target == null ||
-        !(target.tools.contains(op) || (tuning && canTuneRooms))) {
+    // A pending Siri scene can be reviewed in chat without offering scene
+    // previews on regular chat turns. Check the same hub contract as Siri.
+    final supported = op == scenePreview
+        ? target?.kind == 'r' &&
+            _client.supportsWholeHomeAdjustments &&
+            canRunTemporary(op)
+        : target?.tools.contains(op) == true || (tuning && canTuneRooms);
+    if (target == null || !supported) {
       throw StateError('Target or capability changed');
     }
     final args = CustomerAction.from(step['arguments'] as Map);
@@ -1005,11 +1026,19 @@ class HomeAgentCatalog {
       final seconds = values.remove('duration_seconds');
       if (args.containsKey('duration_seconds') &&
           (!_timedPreviews ||
+              !canRunTemporary(op) ||
               !previewTools.contains(op) ||
               seconds is! int ||
               seconds < 1 ||
               seconds > maxPreviewSeconds)) {
         throw const FormatException('Unsupported preview duration');
+      }
+      if ((op == scenePreview || seconds != null) &&
+          !lights.any((l) =>
+              l['light_id'] is String &&
+              l['control_scope'] != 'outside_ha_selection')) {
+        throw const FormatException(
+            'No managed lights available for this preview');
       }
       if (op == scenePreview) {
         // Build a temporary definition locally. Never accept scene IDs,

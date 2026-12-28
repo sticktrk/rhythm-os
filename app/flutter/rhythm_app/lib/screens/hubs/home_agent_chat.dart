@@ -845,7 +845,7 @@ class _HomeAgentChatState extends State<HomeAgentChat> with WidgetsBindingObserv
           if (preview == null) return;
           // Re-read current scope just before consuming permission to dispatch.
           // For saved settings the hub validates the original reviewed plan on apply.
-          if (LightingProposal.supported.contains(preview.operation)) {
+          if (HomeAgentCatalog.voiceTools.contains(preview.operation)) {
             final fresh =
                 await _catalog!.review(step, widget.client.instance, planId);
             if (fresh.digest != preview.digest) {
@@ -1359,7 +1359,7 @@ class _HomeAgentChatState extends State<HomeAgentChat> with WidgetsBindingObserv
                                       : _statusColor(s['status']),
                                   proof: switch (_reviews[i]) {
                                     final review?
-                                        when !LightingProposal.supported
+                                        when !HomeAgentCatalog.voiceTools
                                                 .contains(review.operation) &&
                                             review.proof.isNotEmpty =>
                                       review.proof,

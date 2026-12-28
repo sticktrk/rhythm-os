@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' show mapEquals;
-import 'package:rhythm_sdk/rhythm_sdk.dart';
 import 'package:uuid/uuid.dart';
 
 import 'analytics_service.dart';
@@ -218,7 +217,7 @@ class VoiceAssistant {
         final tools = row['tools'] as List;
         tools.removeWhere((op) =>
             HomeAgentCatalog.voiceTools.contains(op) &&
-            (!_temporary(hub, op) || !_eligible(data, op)));
+            (!catalog.canRunTemporary(op) || !_eligible(data, op)));
       });
       return null;
     }
@@ -321,20 +320,6 @@ class VoiceAssistant {
         output['state'] == 'active';
   }
 
-  bool _temporary(LightingChatHub hub, String id) {
-    final op = hub.contract?.operation(id);
-    return HomeAgentCatalog.voiceTools.contains(id) &&
-        op != null &&
-        op.tier == RhythmAssistantTier.temporaryLightOutput &&
-        op.effect == 'temporary_light_output' &&
-        op.location == 'hub' &&
-        op.method == 'POST' &&
-        op.invocationPath == '/api/assistant/operations/$id' &&
-        op.confirmation == 'session_probe_permission' &&
-        !op.requiresOwnerApproval &&
-        !op.physicalConfirmationRequired;
-  }
-
   Future<VoiceReply> _apply(
       HomeAgentCatalog catalog,
       List<CustomerAction> scope,
@@ -357,7 +342,7 @@ class VoiceAssistant {
     for (final step in steps) {
       final op = step['operation'] as String;
       final ref = step['target'] as String;
-      if (!_temporary(hub, op)) return VoiceReply.review;
+      if (!catalog.canRunTemporary(op)) return VoiceReply.review;
       if (step['status'] != 'review' ||
           !used.add(ref) ||
           catalog.targets[ref]?.kind != 'r' ||
